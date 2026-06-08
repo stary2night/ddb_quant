@@ -1,0 +1,142 @@
+// =============================================================================
+// DDB-Quant: 证券池模块
+// 对应 auto_all: UniverseBase
+// 依赖: trade_calendar.dos, dfs://universe, dfs://market, dfs://base_info
+// =============================================================================
+
+// ── 获取某个交易日的证券池（symbol 列表）────────────────────────────────────
+// univ_name: "MOCK300" / "MOCK500" / symbol vector
+def get_universe(univ_name, trade_date) {
+    tp = typestr(univ_name)
+
+    // 传入 symbol vector：直接返回
+    if (tp in ["FAST SYMBOL VECTOR", "SYMBOL VECTOR",
+               "FAST STRING VECTOR",  "STRING VECTOR"]) {
+        return symbol(univ_name)
+    }
+
+    // 命名证券池：从 dfs://universe 查询
+    univ_tbl = loadTable("dfs://universe", "universe_data")
+
+    // 取 trade_date 当天或之前最近一次调仓的成分
+    uname = symbol([string(univ_name)])[0]
+    latest = exec max(date) from univ_tbl
+             where univ_name = uname
+             and date <= trade_date
+
+    if (size(latest) == 0 or isNull(latest[0])) {
+        print("警告: 证券池 " + string(univ_name) + " 在 " + string(trade_date) + " 前无数据")
+        return symbol([])
+    }
+
+    return exec symbol from univ_tbl
+           where univ_name = uname
+           and date = latest[0]
+}
+
+// ── 获取日期区间内每日证券池（Panel 格式）────────────────────────────────────
+// 返回：Table(date, symbol)，覆盖区间内每个交易日
+// 实现：将季度调仓数据前向填充到每个交易日
+def get_universe_panel(univ_name, start_date, end_date) {
+    tp = typestr(univ_name)
+
+    // 传入 symbol vector：每天都包含这些股票
+    if (tp in ["FAST SYMBOL VECTOR", "SYMBOL VECTOR",
+               "FAST STRING VECTOR",  "STRING VECTOR"]) {
+        trade_dates = get_trade_dates(start_date, end_date)
+        n_dates = size(trade_dates)
+        n_syms  = size(univ_name)
+        return table(
+            take(trade_dates, n_dates * n_syms) as date,
+            symbol(take(string(univ_name), n_dates * n_syms)) as symbol
+        )
+    }
+
+    // 支持 "000300+000905" 语法，合并多个命名证券池
+    name_str = string(univ_name)
+    if (strFind(name_str, "+") >= 0) {
+        parts    = name_str.split("+")
+        combined = get_universe_panel(parts[0], start_date, end_date)
+        for (i in 1..(size(parts)-1)) {
+            combined = unionAll(combined, get_universe_panel(parts[i], start_date, end_date))
+        }
+        return select distinct date, symbol from combined order by date, symbol
+    }
+
+    univ_tbl    = loadTable("dfs://universe", "universe_data")
+    trade_dates = get_trade_dates(start_date, end_date)
+
+    // 取覆盖区间的所有调仓日数据（往前多取一期，保证 start_date 有值）
+    extended_start = start_date - 120  // 往前多取约半年
+    uname = symbol([string(univ_name)])[0]
+    raw = select date, symbol
+          from univ_tbl
+          where univ_name = uname
+          and date between extended_start : end_date
+          order by date
+
+    if (size(raw) == 0) {
+        print("警告: 证券池 " + string(univ_name) + " 无数据")
+        return table(1:0, `date`symbol, [DATE, SYMBOL])
+    }
+
+    // 获取所有调仓日期
+    rebal_dates = exec distinct date from raw order by date
+
+    // 对每个交易日，找其最近一次（<=）的调仓日
+    dates_tbl = table(trade_dates as date)
+
+    // 使用 asof join: 对每个 trade_date，匹配最近的调仓日
+    // aj 同名列右表自动重命名为 t2_date
+    rebal_tbl = table(rebal_dates as date)
+    matched   = aj(dates_tbl, rebal_tbl, `date)
+
+    // 过滤掉第一个调仓日之前没有匹配的行
+    matched = select * from matched where not isNull(rebal_tbl_date)
+
+    // 联接回成分股
+    result = select m.date, r.symbol
+             from matched m
+             inner join raw r
+             on m.rebal_tbl_date = r.date
+
+    return result
+}
+
+// ── 可交易性掩码 ──────────────────────────────────────────────────────────────
+// 对应 auto_all 的 alphaop_consider_tradable
+// 过滤条件：
+//   1. 非一字板（high != low）
+//   2. 上市满60天
+// 返回：Table(date, symbol, is_tradable)
+def get_tradable_mask(start_date, end_date, univ_syms=NULL) {
+    quote = loadTable("dfs://market", "daily_quote")
+    info  = loadTable("dfs://base_info", "stock_info")
+
+    if (typestr(univ_syms) != "VOID") {
+        q = select date, symbol, high, low
+            from quote
+            where date between start_date : end_date
+            and symbol in univ_syms
+    } else {
+        q = select date, symbol, high, low
+            from quote
+            where date between start_date : end_date
+    }
+
+    i = select symbol, list_date from info
+
+    joined = ej(q, i, `symbol)
+
+    return select date, symbol,
+               (high != low and (date - list_date) >= 60) as is_tradable
+           from joined
+}
+
+// ── 全市场证券池（不过滤任何股票）───────────────────────────────────────────
+def get_all_stocks(trade_date) {
+    quote = loadTable("dfs://market", "daily_quote")
+    return exec distinct symbol from quote where date = trade_date
+}
+
+print("✓ universe.dos 加载完成")

@@ -1,0 +1,263 @@
+// =============================================================================
+// DDB-Quant: 阶段2新模块功能验证脚本
+// 验证内容：transaction_cost.dos + query_api.dos
+//
+// 运行方式（Python，推荐）：
+//   python scripts/run_verify.py
+//   （Python 先加载模块再执行此脚本，规避 DolphinDB 预解析限制）
+//
+// 注意：本脚本要求调用前已加载所有模块（load_all.dos 或逐个加载）。
+//   DolphinDB 对整个脚本做预解析，函数体内对模块函数的引用在预解析阶段
+//   也会被检查，故必须在执行前确保模块已加载至命名空间。
+// =============================================================================
+
+// ── 辅助函数（只用内置函数，顶层解析安全）────────────────────────────────────
+
+def chk(cond, label) {
+    if (cond) { print("  ✓ " + label) }
+    else       { print("  ✗ FAIL: " + label) }
+}
+
+// 列名精确匹配：把列名向量拼成字符串再比较
+def cols_match(tbl, expected) {
+    return concat(string(tbl.schema().colDefs.name), ",") == expected
+}
+
+def sep(title) {
+    print("")
+    print("══════════════════════════════════════════════════════")
+    print("  " + title)
+    print("══════════════════════════════════════════════════════")
+}
+
+// 测试用因子（只用内置函数，顶层解析安全）
+def alpha_mom5(data) {
+    return select date, symbol,
+               close / move(close, 5) - 1.0 as alpha_value
+           from data context by symbol
+}
+
+// =============================================================================
+// 主测试函数
+// 函数体内的名称（get_stock_quote 等）在调用时才解析，
+// 届时 load_all.dos 已执行，所有模块函数均已就绪。
+// =============================================================================
+def run_phase2_verify() {
+
+    // 测试常量
+    TEST_STOCK = "000001.SZ"
+    TEST_DATE  = 2023.06.30
+    START_DATE = 2023.01.01
+    END_DATE   = 2023.12.31
+    BENCH      = "000300.IDX"
+    UNIV       = "000300"
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Section 1：query_api — 行情类
+    // ══════════════════════════════════════════════════════════════════════════
+    sep("1 / query_api — 行情类")
+
+    // 1.1 单股全列行情
+    q = get_stock_quote(TEST_STOCK, START_DATE, END_DATE)
+    chk(size(q) > 200,
+        "get_stock_quote: 返回 " + string(size(q)) + " 行（应 ≥ 200）")
+    chk("close" in q.schema().colDefs.name,
+        "get_stock_quote: 含 close 列")
+
+    // 1.2 指定列
+    q2 = get_stock_quote(TEST_STOCK, START_DATE, END_DATE, ["close","volume"])
+    chk(cols_match(q2, "date,symbol,close,volume"),
+        "get_stock_quote(fields): 列 = date,symbol,close,volume")
+
+    // 1.3 前复权收盘价
+    syms5 = (get_index_members(UNIV, TEST_DATE))[0:5]
+    adj   = get_adj_close(syms5, START_DATE, END_DATE)
+    chk(size(adj) > 0 and "adj_close" in adj.schema().colDefs.name,
+        "get_adj_close: 含 adj_close，行数=" + string(size(adj)))
+
+    // 1.4 日收益率
+    rets    = get_returns(syms5, START_DATE, END_DATE)
+    max_ret = exec max(abs(ret)) from rets
+    chk(size(rets) > 0, "get_returns: 返回 " + string(size(rets)) + " 行")
+    chk(max_ret[0] < 0.25,
+        "get_returns: max|ret|=" + format(max_ret[0]*100,"0.00") + "% < 25%")
+
+    // 1.5 截面快照（全列）
+    cs = get_cross_section(TEST_DATE, UNIV)
+    chk(size(cs) >= 200,
+        "get_cross_section: 返回 " + string(size(cs)) + " 行（应 ≈ 300）")
+
+    // 1.6 截面快照（指定列）
+    cs2 = get_cross_section(TEST_DATE, UNIV, ["close","amount"])
+    chk(cols_match(cs2, "date,symbol,close,amount"),
+        "get_cross_section(fields): 列 = date,symbol,close,amount")
+
+    // 1.7 指数行情
+    idx = get_index_quote(BENCH, START_DATE, END_DATE)
+    chk(size(idx) > 200 and "close" in idx.schema().colDefs.name,
+        "get_index_quote: 返回 " + string(size(idx)) + " 行，含 close 列")
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Section 2：query_api — 基础数据类
+    // ══════════════════════════════════════════════════════════════════════════
+    sep("2 / query_api — 基础数据类")
+
+    // 2.1 指数成分
+    syms = get_index_members(UNIV, TEST_DATE)
+    chk(size(syms) >= 250,
+        "get_index_members: 返回 " + string(size(syms)) + " 只（应 ≈ 300）")
+
+    // 2.2 行业分类（asof 点时）
+    ind      = get_industry(syms[0:10], TEST_DATE, "sw1")
+    n_null   = exec sum(isNull(ind[`sw1])) from ind
+    chk(size(ind) == 10, "get_industry: 返回 10 行")
+    chk(n_null[0] == 0,  "get_industry: sw1 列无空值")
+
+    // 2.3 市值
+    mv     = get_mktcap(syms[0:10], TEST_DATE)
+    min_mv = exec min(total_mv) from mv
+    chk(size(mv) > 0,       "get_mktcap: 返回 " + string(size(mv)) + " 行")
+    chk(min_mv[0] > 0,      "get_mktcap: 总市值 > 0")
+
+    // 2.4 股票基本信息
+    info = get_stock_info(symbol([TEST_STOCK]))
+    chk(size(info) >= 1, "get_stock_info: 返回 " + string(size(info)) + " 行")
+    chk("list_date" in info.schema().colDefs.name,
+        "get_stock_info: 含 list_date 列")
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Section 3：transaction_cost — 独立函数
+    // ══════════════════════════════════════════════════════════════════════════
+    sep("3 / transaction_cost — 独立函数")
+
+    print("  [准备] 运行 Q1-2023 小回测...")
+    mini = run_backtest(
+        alpha_mom5, UNIV, 2023.01.01, 2023.03.31,
+        [dict(["name","prob"],  ["winsorize", 0.05]),
+         dict(["name","bound"], ["zscore", 3.0])],
+        1, 5, BENCH
+    )
+    wp = mini["weights"]
+    print("  weights_panel 行数: " + string(size(wp)))
+
+    // 3.1 calc_turnover_detail
+    td       = calc_turnover_detail(wp)
+    min_buy  = exec min(buy_amount)  from td
+    min_sell = exec min(sell_amount) from td
+    chk(size(td) == size(wp),
+        "calc_turnover_detail: 行数与 weights_panel 一致（" + string(size(td)) + "）")
+    chk("buy_amount"  in td.schema().colDefs.name and
+        "sell_amount" in td.schema().colDefs.name,
+        "calc_turnover_detail: 含 buy_amount / sell_amount 列")
+    chk(min_buy[0]  >= 0.0, "calc_turnover_detail: buy_amount  >= 0")
+    chk(min_sell[0] >= 0.0, "calc_turnover_detail: sell_amount >= 0")
+
+    // 3.2 calc_transaction_cost（默认参数）
+    costs    = calc_transaction_cost(wp)
+    min_cost = exec min(daily_cost)    from costs
+    avg_tvr  = exec avg(turnover_rate) from costs
+    avg_cost = exec avg(daily_cost)    from costs
+    chk(size(costs) > 0,    "calc_transaction_cost: 返回 " + string(size(costs)) + " 行")
+    chk(min_cost[0] >= 0.0, "calc_transaction_cost: daily_cost >= 0")
+    chk(avg_tvr[0]  >  0.0, "calc_transaction_cost: 平均换手率 > 0")
+    print("  日均换手率: " + format(avg_tvr[0]*100,"0.00") + "%" +
+          "  |  日均成本: " + format(avg_cost[0]*10000,"0.000") + " bps")
+
+    // 3.3 低佣金应 < 默认佣金
+    costs_low     = calc_transaction_cost(wp, 0.00005, 0.001)
+    avg_cost_low  = exec avg(daily_cost) from costs_low
+    avg_cost_dflt = exec avg(daily_cost) from costs
+    chk(avg_cost_low[0] < avg_cost_dflt[0],
+        "低佣金(0.00005) 日均成本 < 默认佣金(0.0003)")
+
+    // 3.4 calc_net_return
+    gross_dr  = mini["daily_returns"]
+    net_dr    = calc_net_return(gross_dr, costs)
+    gross_cum = (exec prod(1.0 + portfolio_return) from gross_dr) - 1.0
+    net_cum   = (exec prod(1.0 + portfolio_return) from net_dr)   - 1.0
+    chk(size(net_dr) == size(gross_dr),
+        "calc_net_return: 行数与原 daily_returns 一致")
+    chk("daily_cost" in net_dr.schema().colDefs.name,
+        "calc_net_return: 含 daily_cost 列")
+    chk(net_cum <= gross_cum,
+        "calc_net_return: 净累计(" + format(net_cum*100,"0.00") +
+        "%) ≤ 毛累计(" + format(gross_cum*100,"0.00") + "%)")
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Section 4：run_backtest — cost_params 集成
+    // ══════════════════════════════════════════════════════════════════════════
+    sep("4 / run_backtest — cost_params 集成")
+
+    print("  [运行] 2023 全年 + cost_params=true ...")
+    r = run_backtest(
+        alpha_mom5, UNIV, START_DATE, END_DATE,
+        [dict(["name","prob"],  ["winsorize", 0.05]),
+         dict(["name","bound"], ["zscore", 3.0])],
+        1, 5, BENCH,
+        cost_params = true
+    )
+
+    // 4.1 新键不为 NULL（isNull(Table/dict) 返回向量，改用 typestr 检查）
+    chk(typestr(r["costs"])             != "VOID", "result[costs] 不为 NULL")
+    chk(typestr(r["net_stats"])         != "VOID", "result[net_stats] 不为 NULL")
+    chk(typestr(r["net_daily_returns"]) != "VOID", "result[net_daily_returns] 不为 NULL")
+
+    // 4.2 扣费后指标劣于扣费前
+    gross_ann = r["stats"]["年化收益率"]
+    net_ann   = r["net_stats"]["年化收益率"]
+    chk(net_ann < gross_ann,
+        "net 年化收益(" + format(net_ann*100,"0.00") +
+        "%) < gross(" + format(gross_ann*100,"0.00") + "%)")
+
+    gross_sr = r["stats"]["夏普比率"]
+    net_sr   = r["net_stats"]["夏普比率"]
+    chk(net_sr < gross_sr,
+        "net 夏普(" + format(net_sr,"0.000") +
+        ") < gross(" + format(gross_sr,"0.000") + ")")
+
+    // 4.3 自定义 cost_params（只传 commission，stamp_duty 用默认）
+    r2 = run_backtest(
+        alpha_mom5, UNIV, START_DATE, END_DATE,
+        [], 1, 5, BENCH,
+        cost_params = dict(["commission"], [0.00005])
+    )
+    chk(typestr(r2["net_stats"]) != "VOID",
+        "自定义 cost_params（只传 commission）可正常运行")
+
+    // 4.4 不传 cost_params → 向后兼容
+    r3 = run_backtest(alpha_mom5, UNIV, START_DATE, END_DATE, [], 1, 5, BENCH)
+    chk(typestr(r3["net_stats"]) == "VOID",
+        "不传 cost_params → net_stats 为 NULL（向后兼容 ✓）")
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Section 5：query_api — 回测结果查询
+    // ══════════════════════════════════════════════════════════════════════════
+    sep("5 / query_api — 回测结果查询")
+
+    print("  [运行] save_result=1，写入 dfs://results ...")
+    r_sv     = run_backtest(alpha_mom5, UNIV, START_DATE, END_DATE,
+                            [], 1, 5, BENCH, save_result=1)
+    saved_id = r_sv["run_id"]
+
+    bt_list = list_backtests()
+    chk(size(bt_list) > 0,
+        "list_backtests: 返回 " + string(size(bt_list)) + " 条历史回测")
+
+    bt = get_backtest_result(saved_id)
+    chk(typestr(bt["stats"]) != "VOID",
+        "get_backtest_result: stats 不为 NULL")
+    chk(size(bt["daily_returns"]) > 200,
+        "get_backtest_result: daily_returns " + string(size(bt["daily_returns"])) + " 行")
+    chk(size(bt["weights"]) > 1000,
+        "get_backtest_result: weights " + string(size(bt["weights"])) + " 行")
+
+    // ══════════════════════════════════════════════════════════════════════════
+    sep("验证完成")
+    print("请检查上方输出：✓ 表示通过，✗ FAIL 表示有问题")
+    print("若全部为 ✓，transaction_cost.dos + query_api.dos 功能正常")
+}
+
+// =============================================================================
+// 入口：调用主测试函数
+// =============================================================================
+run_phase2_verify()

@@ -1,0 +1,53 @@
+// =============================================================================
+// DDB-Quant: 价值因子单因子策略
+// 因子: EP（1/PE_TTM）+ BP（1/PB）等权合成
+// 证券池: CSI800（沪深300 + 中证500）
+// 时间: 2020-01-01 ~ 2024-10-31
+// 策略类型: 纯多头（long-only），bench=000300.IDX
+//
+// 运行前提：已执行 load_all.dos（加载所有模块）
+// =============================================================================
+
+def alpha_value_ep_bp(data) {
+    min_d = exec min(date) from data
+    max_d = exec max(date) from data
+    syms  = exec distinct symbol from data
+
+    ind_tbl = loadTable("dfs://market", "stock_indicators")
+    ind = select date, symbol, pe_ttm, pb
+          from ind_tbl
+          where date between min_d[0] : max_d[0]
+          and symbol in syms
+
+    ind_valid = select date, symbol,
+                    iif(pe_ttm > 0, 1.0 / pe_ttm, double(NULL)) as ep,
+                    iif(pb > 0,     1.0 / pb,      double(NULL)) as bp
+                from ind
+
+    ep_z = select date, symbol,
+               (ep - avg(ep)) / iif(std(ep) < 1e-10, 1.0, std(ep)) as ep_z
+           from ind_valid where not isNull(ep)
+           context by date
+
+    bp_z = select date, symbol,
+               (bp - avg(bp)) / iif(std(bp) < 1e-10, 1.0, std(bp)) as bp_z
+           from ind_valid where not isNull(bp)
+           context by date
+
+    joined = ej(ep_z, bp_z, `date`symbol)
+    return select date, symbol, (ep_z + bp_z) / 2.0 as alpha_value
+           from joined where not isNull(ep_z) and not isNull(bp_z)
+}
+
+// 纯多头：winsorize + zscore 后只保留正值（高价值股），与指数比较
+alpha_ops = [
+    dict(["name", "prob"],  ["winsorize", 0.05]),
+    dict(["name", "bound"], ["zscore", 3.0]),
+    dict(["name"],          ["long_only"])
+]
+
+result = run_backtest(
+    alpha_value_ep_bp, "000300+000905",
+    2020.01.01, 2024.10.31,
+    alpha_ops, 1, 5, "000300.IDX"
+)

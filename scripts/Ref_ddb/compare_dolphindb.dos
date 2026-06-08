@@ -1,0 +1,129 @@
+clearCachedModules()
+go;
+
+login(`admin, `123456)
+
+use factorBacktest
+
+
+factorTB = loadText("/factor_backtest_data/factorTB.csv")
+mktmvTB = loadText("/factor_backtest_data/mktmvTB.csv")
+industryTB = loadText("/factor_backtest_data/industryTB.csv")
+bp_factorTB = loadText("/factor_backtest_data/bp_factorTB.csv")
+bpTB = loadText("/factor_backtest_data/bpTB.csv")
+retTB = loadText("/factor_backtest_data/retTB.csv")
+benchmarkTB = loadText("/factor_backtest_data/benchmarkTB.csv")
+
+select top 100 * from factorTB
+select top 100 * from mktmvTB
+select top 100 * from industryTB
+select top 100 * from bp_factorTB
+select top 100 * from bpTB
+select top 100 * from retTB
+select top 100 * from benchmarkTB
+
+start = time(now())
+// 数据预处理
+factorNew = preprocess(factorTB,
+    "factor", 
+    mktmvTB = mktmvTB, 
+    industryTB = industryTB, 
+    dateName = "trade_date", 
+    securityName = "stock_code", 
+    mvName = "mktmv", 
+    indName = "industry", 
+    delOutlierIf = true, 
+    standardizeIf = true, 
+    neutralizeIf = true, 
+    delOutlierMethod = "mad", 
+    standardizeMethod = "rank", 
+    n = 3,
+    modify = false , 
+    startDate = 2008.01.04, 
+    endDate = 2017.01.20)
+
+end = time(now())
+print((end - start) + "ms")
+
+// 观察factor因子预处理后结果
+select top 100 * from factorNew
+
+// trade_date	stock_code	   factor
+// 2008.01.04	000002	    -0.06393232889798993
+// 2008.01.04	000006	    1.5546531851632837
+// 2008.01.04	000009	    -1.2096673940460276
+// 2008.01.04	000011	    0.7557481911404614
+// 2008.01.04	000012	    0.32144219178486666
+
+
+start = time(now())
+
+// 数据预处理
+bpNew = preprocess(bpTB,
+    "bp", 
+    mktmvTB = mktmvTB, 
+    industryTB = industryTB, 
+    dateName = "trade_date", 
+    securityName = "stock_code", 
+    mvName = "mktmv", 
+    indName = "industry", 
+    delOutlierIf = true, 
+    standardizeIf = true, 
+    neutralizeIf = true, 
+    delOutlierMethod = "mad", 
+    standardizeMethod = "rank", 
+    n = 3,
+    modify = false , 
+    startDate = 2008.01.04, 
+    endDate = 2017.01.20)
+
+end = time(now())
+print((end - start) + "ms")
+
+
+
+// 单因子分析
+start = time(now())
+singleResult = singleFactorAnalysis(factorNew , 
+    retTB , 
+    "factor" , 
+    nGroups = 5, 
+    rf =0.0, 
+    mktmvDF = mktmvTB , 
+    dateName ="trade_date", 
+    securityName = "stock_code" , 
+    retName ="ret", 
+    mvName = "mktmv" , 
+    startDate=2008.01.04 , 
+    endDate = 2017.01.20 , 
+    maxLags=NULL, 
+    benchmark = benchmarkTB , 
+    period = "DAILY" )
+end = time(now())
+print((end - start) + "ms")
+
+
+// 多因子分析
+start = time(now())
+doubleResult = doubleFactorAnalysis(bpNew , 
+    factorNew , 
+    retTB , 
+    "bp" , 
+    "factor" , 
+    nGroups1 = 5 ,
+    nGroups2 = 5 , 
+    mktmvTb = mktmvTB , 
+    dateName ="trade_date" , 
+    securityName ="stock_code",
+    retName ="ret" , 
+    mvName ="mktmv" , 
+    startDate = 2008.01.04, 
+    endDate = 2017.01.20, 
+    maxLags = NULL, 
+    rf=0.0 , 
+    benchmark =NULL, 
+    period = "WEEKLY", 
+    regressionStep = false)
+end = time(now())
+print((end - start) + "ms")
+

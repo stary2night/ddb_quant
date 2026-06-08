@@ -1,0 +1,599 @@
+// =============================================================================
+// DDB-Quant: 端到端测试套件
+// 执行前提: 已调用 load_all.dos 加载所有模块，且数据库已初始化并生成模拟数据
+// 测试范围: 数据完整性 → 单元测试 → 集成测试 → 完整回测
+// =============================================================================
+
+// ── 测试辅助函数 ──────────────────────────────────────────────────────────────
+def assert_true(cond, msg) {
+    if (not cond) throw "ASSERT FAIL: " + msg
+}
+
+def assert_approx(val, expected, tol, msg) {
+    if (isNull(val)) throw "ASSERT FAIL [" + msg + "]: 值为 NULL"
+    if (abs(val - expected) > tol) {
+        throw "ASSERT FAIL [" + msg + "]: " + string(val) +
+              " != " + string(expected) + " (tol=" + string(tol) + ")"
+    }
+}
+
+// =============================================================================
+// 因子函数：全局定义（DolphinDB 不允许在函数内部定义命名函数）
+// =============================================================================
+def e2e_alpha_mom10(data) {
+    return select date, symbol,
+               close / move(close, 10) - 1.0 as alpha_value
+           from data
+           context by symbol
+}
+
+def e2e_alpha_mom20(data) {
+    return select date, symbol,
+               close / move(close, 20) - 1.0 as alpha_value
+           from data
+           context by symbol
+}
+
+def e2e_alpha_mavg(data) {
+    return select date, symbol,
+               close - mavg(close, 10) as alpha_value
+           from data
+           context by symbol
+}
+
+def e2e_alpha_rev5(data) {
+    return select date, symbol,
+               -(close / move(close, 5) - 1.0) as alpha_value
+           from data
+           context by symbol
+}
+
+// 参数扫描辅助：带周期参数的动量因子
+def e2e_alpha_mom_n(data, n) {
+    return select date, symbol,
+               close / move(close, n) - 1.0 as alpha_value
+           from data
+           context by symbol
+}
+
+// 参数扫描工厂：使用 partial 固定 n 参数
+def e2e_make_momentum(params) {
+    n = int(params["period"])
+    return e2e_alpha_mom_n{, n}
+}
+
+// =============================================================================
+// Test 1: 模拟数据完整性
+// =============================================================================
+def test_mock_data() {
+    print("\n─── Test 1: 模拟数据完整性 ───")
+
+    quote = loadTable("dfs://market", "daily_quote")
+    n_syms = exec nunique(symbol) from quote
+    n_days = exec nunique(date)   from quote
+    n_rows = exec count(*)        from quote
+
+    assert_true(n_syms[0] == 500,
+                "股票数应为500，实际=" + string(n_syms[0]))
+    assert_true(n_days[0] > 1100 and n_days[0] < 1310,
+                "交易日应在1100~1300，实际=" + string(n_days[0]))
+    assert_true(n_rows[0] > 550000,
+                "数据行数应>55万，实际=" + string(n_rows[0]))
+
+    // 价格合法性
+    bad = exec count(*) from quote where close <= 0 or isNull(close)
+    assert_true(bad[0] == 0, "存在非法收盘价")
+
+    // high >= close >= low
+    bad2 = exec count(*) from quote where high < close or low > close
+    assert_true(bad2[0] == 0, "存在 high<close 或 low>close 的异常行")
+
+    print("  PASS ✓ | 股票=" + string(n_syms[0]) +
+          " | 交易日=" + string(n_days[0]) +
+          " | 行数=" + string(n_rows[0]))
+}
+
+// =============================================================================
+// Test 2: 交易日历模块
+// =============================================================================
+def test_trade_calendar() {
+    print("\n─── Test 2: 交易日历模块 ───")
+
+    dates = get_trade_dates(2022.01.01, 2022.03.31)
+    assert_true(size(dates) > 55 and size(dates) < 70,
+                "2022Q1 应有约60个交易日，实际=" + string(size(dates)))
+
+    // 调仓日（月频）
+    rebal = get_rebalance_dates(2022.01.01, 2022.12.31, 21)
+    assert_true(size(rebal) >= 10 and size(rebal) <= 14,
+                "月频调仓日数量应在10~14，实际=" + string(size(rebal)))
+
+    // 偏移：正向
+    d0 = 2022.06.01
+    d1 = offset_trade_date(d0, 5)
+    assert_true(d1 > d0 and (d1 - d0) <= 10,
+                "offset_trade_date(+5) 结果异常: " + string(d1))
+
+    // 偏移：负向
+    d2 = offset_trade_date(d0, -5)
+    assert_true(d2 < d0 and (d0 - d2) <= 10,
+                "offset_trade_date(-5) 结果异常: " + string(d2))
+
+    // count_trade_days 验证
+    n = count_trade_days(2022.01.01, 2022.03.31)
+    assert_true(n == size(dates), "count_trade_days 与 get_trade_dates 不一致")
+
+    print("  PASS ✓ | 2022Q1交易日=" + string(size(dates)) +
+          " | 月频调仓日=" + string(size(rebal)))
+}
+
+// =============================================================================
+// Test 3: 证券池模块
+// =============================================================================
+def test_universe() {
+    print("\n─── Test 3: 证券池模块 ───")
+
+    // 单日查询
+    test_date = 2022.06.30
+    syms = get_universe("MOCK300", test_date)
+    assert_true(size(syms) > 0 and size(syms) <= 300,
+                "MOCK300 成分数应<=300，实际=" + string(size(syms)))
+
+    syms500 = get_universe("MOCK500", test_date)
+    assert_true(size(syms500) > 0 and size(syms500) <= 500,
+                "MOCK500 成分数应<=500，实际=" + string(size(syms500)))
+
+    // MOCK300 应是 MOCK500 的子集
+    overlap = size(syms[syms in syms500])
+    assert_true(overlap == size(syms),
+                "MOCK300 成分应全部在 MOCK500 中，overlap=" + string(overlap))
+
+    // Panel 查询：行数 = 交易日 × 成分数（近似）
+    panel = get_universe_panel("MOCK300", 2022.01.01, 2022.03.31)
+    n_panel_dates = exec nunique(date) from panel
+    assert_true(n_panel_dates[0] > 55,
+                "Panel 应覆盖>55天，实际=" + string(n_panel_dates[0]))
+
+    // 可交易性掩码
+    mask = get_tradable_mask(2022.01.01, 2022.01.31)
+    assert_true(size(mask) > 0, "可交易掩码为空")
+    n_tradable = exec sum(is_tradable) from mask
+    assert_true(n_tradable[0] > 0, "可交易股票数为0")
+
+    print("  PASS ✓ | MOCK300=" + string(size(syms)) +
+          " | MOCK500=" + string(size(syms500)) +
+          " | Panel天数=" + string(n_panel_dates[0]))
+}
+
+// =============================================================================
+// Test 4: AlphaOp 单元测试
+// =============================================================================
+def test_alpha_ops() {
+    print("\n─── Test 4: AlphaOp 单元测试 ───")
+
+    // 构造10只股票的单日截面数据（含极端值）
+    mock = table(
+        take(2022.01.04, 10)                                    as date,
+        symbol("s" + string(1..10))                             as symbol,
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 100.0] as alpha_value
+    )
+
+    // winsorize: 100.0 应被截断至 p90 分位
+    win_r = op_winsorize(mock, 0.1)
+    max_v = exec max(alpha_value) from win_r
+    assert_true(max_v[0] < 100.0,
+                "winsorize 后 max 应<100，实际=" + string(max_v[0]))
+
+    // zscore: 均值应接近0，标准差接近1
+    zsc_r  = op_zscore(mock, 0.0)
+    mean_v = exec avg(alpha_value) from zsc_r
+    assert_approx(mean_v[0], 0.0, 0.01, "zscore 后均值")
+    std_v  = exec std(alpha_value) from zsc_r
+    assert_approx(std_v[0], 1.0, 0.05, "zscore 后标准差")
+
+    // scale: 权重绝对值之和 = 1
+    scl_r   = op_scale(mock)
+    sum_abs = exec sum(abs(alpha_value)) from scl_r
+    assert_approx(sum_abs[0], 1.0, 0.001, "scale 后权重之和")
+
+    // rank: 输出应在 [-1, 1] 区间
+    rnk_r  = op_rank(mock)
+    max_rk = exec max(alpha_value) from rnk_r
+    min_rk = exec min(alpha_value) from rnk_r
+    assert_true(max_rk[0] <= 1.0 + 1e-9,  "rank 最大值应<=1，实际=" + string(max_rk[0]))
+    assert_true(min_rk[0] >= -1.0 - 1e-9, "rank 最小值应>=-1，实际=" + string(min_rk[0]))
+
+    // long_only: 负值应被置 NULL
+    lo_r     = op_long_only(mock)
+    // mock 全为正值，NULL 数量应为 0
+    n_null   = exec count(*) from lo_r where isNull(alpha_value)
+    assert_true(n_null[0] == 0, "long_only 对正值不应产生 NULL")
+
+    // 含负值时 long_only 应过滤
+    mock_neg = table(
+        take(2022.01.04, 4)          as date,
+        symbol(["a","b","c","d"])    as symbol,
+        [-1.0, 2.0, -3.0, 4.0]      as alpha_value
+    )
+    lo_neg   = op_long_only(mock_neg)
+    n_null2  = exec count(*) from lo_neg where isNull(alpha_value)
+    assert_true(n_null2[0] == 2, "long_only 应过滤2个负值，实际=" + string(n_null2[0]))
+
+    // op chain: winsorize → zscore → scale
+    ops = [
+        dict(["name","prob"],  ["winsorize", 0.1]),
+        dict(["name","bound"], ["zscore", 3.0]),
+        dict(["name"],         ["scale"])
+    ]
+    chain_r   = apply_alpha_ops(mock, ops)
+    chain_sum = exec sum(abs(alpha_value)) from chain_r
+    assert_approx(chain_sum[0], 1.0, 0.001, "操作链结束后权重之和")
+
+    print("  PASS ✓ | winsorize/zscore/scale/rank/long_only/chain 均通过")
+}
+
+// =============================================================================
+// Test 5: Alpha 管道测试（因子计算 + AlphaOp + universe 过滤 + delay）
+// =============================================================================
+def test_alpha_pipeline() {
+    print("\n─── Test 5: Alpha 管道测试 ───")
+
+    start_d = 2022.01.01
+    end_d   = 2022.06.30
+
+    univ_panel = get_universe_panel("MOCK300", start_d, end_d)
+    all_syms   = exec distinct symbol from univ_panel
+    data       = load_alpha_data(start_d, end_d, all_syms, 30)
+    tradable   = get_tradable_mask(start_d, end_d)
+
+    ops = [
+        dict(["name","prob"],  ["winsorize", 0.05]),
+        dict(["name","bound"], ["zscore", 3.0]),
+        dict(["name"],         ["scale"])
+    ]
+
+    result = run_alpha_pipeline(e2e_alpha_mom10, ops, data, univ_panel, tradable, 1, 0)
+
+    // 格式检查
+    cols = result.schema().colDefs.name
+    for (col in ["date", "symbol", "alpha_value"]) {
+        assert_true(col in cols, "结果缺少列: " + col)
+    }
+
+    // 行数检查：应有合理数量
+    assert_true(size(result) > 1000,
+                "结果行数过少，实际=" + string(size(result)))
+
+    // 权重检查：每日权重绝对值之和应接近1（scale 后）
+    // 注意：部分日期因 NULL 过滤后可能股票数很少，允许较宽容差
+    daily_sum = select date, sum(abs(alpha_value)) as wt_sum
+                from result
+                where not isNull(alpha_value)
+                group by date
+    max_sum = exec max(wt_sum) from daily_sum
+    min_sum = exec min(wt_sum) from daily_sum
+    assert_approx(max_sum[0], 1.0, 0.01, "daily 最大权重和")
+    assert_approx(min_sum[0], 1.0, 0.05, "daily 最小权重和")
+
+    // delay 验证：result 中的日期应比 data 日期少（前 delay 天无法计算 lag）
+    data_dates   = exec nunique(date) from data where date between start_d : end_d
+    result_dates = exec nunique(date) from result
+    assert_true(result_dates[0] <= data_dates[0],
+                "delay 后交易日数应 <= 原始数据日数")
+
+    avg_wt_sum = exec avg(wt_sum) from daily_sum
+    print("  PASS ✓ | 输出行=" + string(size(result)) +
+          " | 日均权重和=" + string(round(avg_wt_sum[0], 4)))
+}
+
+// =============================================================================
+// Test 6: 绩效统计模块
+// =============================================================================
+def test_stat_engine() {
+    print("\n─── Test 6: 绩效统计模块 ───")
+
+    // 构造模拟日收益（均值=0.05%，波动=1%，约250天）
+    // DolphinDB norm(mean, stdev, n) 生成正态随机数
+    n = 250
+    setRandomSeed(42)
+    mock_rets  = norm(0.0005, 0.01, n)
+    mock_bench = norm(0.0002, 0.008, n)
+    dates = get_trade_dates(2022.01.01, 2022.12.31)[0:n]
+
+    daily_ret = table(
+        dates                    as date,
+        mock_rets                as portfolio_return,
+        mock_bench               as benchmark_return,
+        mock_rets - mock_bench   as excess_return,
+        take(100, n)             as n_holdings
+    )
+
+    stats = calc_stats(daily_ret)
+
+    // 检查所有必需字段
+    required = ["年化收益率", "夏普比率", "信息比率", "最大回撤",
+                "年化超额收益", "回测天数", "年化波动率", "卡玛比率"]
+    for (k in required) {
+        assert_true(k in stats.keys(), "calc_stats 缺少字段: " + k)
+    }
+
+    // 基本合理性检查
+    assert_true(stats["回测天数"] == double(n),
+                "回测天数不对，应=" + string(n) + " 实际=" + string(stats["回测天数"]))
+    assert_true(not isNull(stats["夏普比率"]),     "夏普比率为 NULL")
+    assert_true(stats["最大回撤"] <= 0.0,          "最大回撤应<=0")
+    assert_true(stats["年化波动率"] > 0.0,         "年化波动率应>0")
+    assert_true(abs(stats["夏普比率"]) < 20.0,     "夏普比率绝对值异常大")
+
+    // IC 模块：构造因子值 + 前向收益，验证 IC 计算不崩溃
+    univ_panel = get_universe_panel("MOCK300", 2022.01.01, 2022.06.30)
+    all_syms   = exec distinct symbol from univ_panel
+    data       = load_alpha_data(2022.01.01, 2022.06.30, all_syms, 30)
+
+    alpha_raw = select date, symbol,
+                    close / move(close, 10) - 1.0 as alpha_value
+                from data
+                context by symbol
+    alpha_raw = select a.date, a.symbol, a.alpha_value
+                from alpha_raw a
+                inner join univ_panel u
+                on a.date = u.date and a.symbol = u.symbol
+    alpha_raw = select * from alpha_raw where not isNull(alpha_value)
+
+    ic_stats = calc_ic(alpha_raw)
+    assert_true("IC均值(1d)" in ic_stats.keys(), "calc_ic 缺少 IC均值(1d)")
+    assert_true(not isNull(ic_stats["IC均值(1d)"]), "IC均值(1d) 为 NULL")
+    assert_true(abs(ic_stats["IC均值(1d)"]) <= 1.0,
+                "IC 均值超出 [-1,1] 范围: " + string(ic_stats["IC均值(1d)"]))
+
+    print("  PASS ✓ | 夏普=" + string(round(stats["夏普比率"], 3)) +
+          " | 最大回撤=" + string(round(stats["最大回撤"] * 100, 2)) + "%" +
+          " | IC均值(1d)=" + string(round(ic_stats["IC均值(1d)"], 4)))
+}
+
+// =============================================================================
+// Test 7: 完整单因子回测（端到端）
+// =============================================================================
+def test_single_factor_backtest() {
+    print("\n─── Test 7: 单因子回测（端到端）───")
+
+    // 注意：mock 数据无真实行业分类，不使用 neutralize_industry
+    ops = [
+        dict(["name","prob"],  ["winsorize", 0.05]),
+        dict(["name","bound"], ["zscore", 3.0]),
+        dict(["name"],         ["scale"])
+    ]
+
+    result = run_backtest(
+        alpha_func   = e2e_alpha_mom20,
+        univ_name    = "MOCK300",
+        start_date   = 2022.01.01,
+        end_date     = 2022.12.31,
+        alpha_ops    = ops,
+        delay        = 1,
+        interval     = 1,
+        bench_symbol = "mock300.IDX",
+        save_result  = 0
+    )
+
+    // 结构检查：返回 dict 包含所有预期键
+    for (k in ["stats", "ic_stats", "daily_returns", "weights", "turnover", "quantile"]) {
+        assert_true(k in result.keys(), "回测结果缺少键: " + k)
+    }
+
+    stats    = result["stats"]
+    ic_stats = result["ic_stats"]
+    daily    = result["daily_returns"]
+
+    // 交易日数检查
+    n_days = size(daily)
+    assert_true(n_days > 200 and n_days < 280,
+                "2022年应有200~280个交易日，实际=" + string(n_days))
+
+    // 统计指标合理性
+    assert_true(not isNull(stats["夏普比率"]) and abs(stats["夏普比率"]) < 20.0,
+                "夏普比率异常: " + string(stats["夏普比率"]))
+    assert_true(stats["最大回撤"] <= 0.0,
+                "最大回撤应<=0，实际=" + string(stats["最大回撤"]))
+    assert_true(not isNull(ic_stats["IC均值(1d)"]),
+                "IC均值为 NULL")
+
+    // weights 行数应与 daily 行数匹配（每日都有持仓）
+    n_weight_dates = exec nunique(date) from result["weights"]
+    assert_true(n_weight_dates[0] >= n_days - 5,
+                "weights 覆盖交易日数异常: " + string(n_weight_dates[0]))
+
+    // turnover 检查：换手率应在合理范围
+    avg_tvr = exec avg(turnover) from result["turnover"]
+    assert_true(avg_tvr[0] > 0.0 and avg_tvr[0] < 2.0,
+                "日均换手率异常: " + string(avg_tvr[0]))
+
+    // quantile 检查：有5组分层数据
+    q_summary = result["quantile"]["summary"]
+    n_groups  = size(q_summary)
+    assert_true(n_groups == 5,
+                "分层数应为5，实际=" + string(n_groups))
+
+    print("  PASS ✓ | 交易日=" + string(n_days) +
+          " | 夏普=" + string(round(stats["夏普比率"], 3)) +
+          " | IC均值=" + string(round(ic_stats["IC均值(1d)"], 4)) +
+          " | ICIR=" + string(round(ic_stats["ICIR(1d)"], 3)))
+}
+
+// =============================================================================
+// Test 8: 调仓频率测试（日频 vs 月频）
+// =============================================================================
+def test_interval_backtest() {
+    print("\n─── Test 8: 月频调仓回测 ───")
+
+    result_daily = run_backtest(
+        e2e_alpha_mavg, "MOCK300", 2022.01.01, 2022.12.31,
+        interval=1, save_result=0
+    )
+    result_monthly = run_backtest(
+        e2e_alpha_mavg, "MOCK300", 2022.01.01, 2022.12.31,
+        interval=21, save_result=0
+    )
+
+    // 两者每日收益行数应相同（都覆盖全年交易日）
+    n_daily_ret   = size(result_daily["daily_returns"])
+    n_monthly_ret = size(result_monthly["daily_returns"])
+    assert_true(n_monthly_ret == n_daily_ret,
+                "月频和日频的 daily_returns 行数应相同，daily=" + string(n_daily_ret) +
+                " monthly=" + string(n_monthly_ret))
+
+    // 月频 weights 日期覆盖少于日频（第一个调仓日前约一个月无持仓，属正常行为）
+    // 容差放宽到 interval+5 天
+    n_daily_wt   = exec nunique(date) from result_daily["weights"]
+    n_monthly_wt = exec nunique(date) from result_monthly["weights"]
+    assert_true(n_monthly_wt[0] >= n_daily_wt[0] - 26,
+                "月频 weights 覆盖交易日数异常，daily=" + string(n_daily_wt[0]) +
+                " monthly=" + string(n_monthly_wt[0]))
+
+    // 核心验证：月频换手率应低于日频换手率
+    tvr_daily   = exec avg(turnover) from result_daily["turnover"]
+    tvr_monthly = exec avg(turnover) from result_monthly["turnover"]
+    assert_true(tvr_monthly[0] < tvr_daily[0],
+                "月频换手率应低于日频，daily=" + string(round(tvr_daily[0]*100,2)) +
+                "% monthly=" + string(round(tvr_monthly[0]*100,2)) + "%")
+
+    print("  PASS ✓ | 日频换手=" + string(round(tvr_daily[0]*100, 2)) +
+          "% | 月频换手=" + string(round(tvr_monthly[0]*100, 2)) + "%")
+}
+
+// =============================================================================
+// Test 9: 多因子合成测试
+// =============================================================================
+def test_multi_factor() {
+    print("\n─── Test 9: 多因子合成回测 ───")
+
+    result = run_backtest_multi(
+        alpha_funcs     = [e2e_alpha_mom20, e2e_alpha_rev5],
+        univ_name       = "MOCK300",
+        start_date      = 2022.01.01,
+        end_date        = 2022.12.31,
+        combine_method  = "weighted",
+        combine_weights = [0.6, 0.4],
+        post_ops        = [dict(["name"], ["scale"])],
+        bench_symbol    = "mock300.IDX"
+    )
+
+    // 结构检查
+    for (k in ["stats", "ic_stats", "daily_returns", "weights", "turnover"]) {
+        assert_true(k in result.keys(), "多因子回测结果缺少键: " + k)
+    }
+
+    stats    = result["stats"]
+    ic_stats = result["ic_stats"]
+
+    assert_true(not isNull(stats["夏普比率"]),
+                "多因子夏普比率为 NULL")
+    assert_true(abs(stats["夏普比率"]) < 20.0,
+                "多因子夏普比率异常: " + string(stats["夏普比率"]))
+    assert_true(not isNull(ic_stats["IC均值(1d)"]),
+                "多因子 IC均值 为 NULL")
+
+    // 持仓权重之和验证（每日权重绝对值之和应接近1）
+    daily_wt_sum = select date, sum(abs(weight)) as wt_sum
+                   from result["weights"]
+                   where not isNull(weight)
+                   group by date
+    avg_wt = exec avg(wt_sum) from daily_wt_sum
+    assert_approx(avg_wt[0], 1.0, 0.05, "多因子日均权重绝对值之和")
+
+    print("  PASS ✓ | 夏普=" + string(round(stats["夏普比率"], 3)) +
+          " | IC=" + string(round(ic_stats["IC均值(1d)"], 4)))
+}
+
+// =============================================================================
+// Test 10: 参数扫描测试
+// =============================================================================
+def test_param_scan() {
+    print("\n─── Test 10: 参数扫描（动量周期）───")
+
+    scan_result = run_param_scan(
+        e2e_make_momentum,
+        dict(["period"], [[5, 10, 20]]),
+        "MOCK300",
+        2021.01.01,
+        2022.12.31,
+        bench_symbol = "mock300.IDX"
+    )
+
+    // 结构检查：应有3行（3个参数值）
+    assert_true(size(scan_result) == 3,
+                "参数扫描应有3行结果，实际=" + string(size(scan_result)))
+
+    // 列检查
+    cols = scan_result.schema().colDefs.name
+    for (col in ["param_val", "sharpe", "ir", "ann_exc", "max_dd"]) {
+        assert_true(col in cols, "参数扫描结果缺少列: " + col)
+    }
+
+    // 合理性：没有全 NULL 的夏普
+    n_null_sharpe = exec count(*) from scan_result where isNull(sharpe)
+    assert_true(n_null_sharpe[0] == 0,
+                "参数扫描有 NULL 夏普比率，数量=" + string(n_null_sharpe[0]))
+
+    // 最大回撤应全部 <= 0
+    n_bad_dd = exec count(*) from scan_result where max_dd > 0
+    assert_true(n_bad_dd[0] == 0,
+                "参数扫描有正的最大回撤，数量=" + string(n_bad_dd[0]))
+
+    print("  PASS ✓ | 扫描3组参数完成")
+    print(scan_result)
+}
+
+// =============================================================================
+// 主测试运行器
+// =============================================================================
+def run_all_tests() {
+    print_sep("DDB-Quant 端到端测试套件")
+    t0 = now()
+
+    tests = [
+        ["数据完整性",  test_mock_data],
+        ["交易日历",    test_trade_calendar],
+        ["证券池模块",  test_universe],
+        ["AlphaOp单元", test_alpha_ops],
+        ["Alpha管道",   test_alpha_pipeline],
+        ["绩效统计",    test_stat_engine],
+        ["单因子回测",  test_single_factor_backtest],
+        ["调仓频率",    test_interval_backtest],
+        ["多因子合成",  test_multi_factor],
+        ["参数扫描",    test_param_scan]
+    ]
+
+    passed = 0
+    failed = 0
+    fails  = []
+
+    for (t in tests) {
+        name = t[0]
+        func = t[1]
+        try {
+            func()
+            passed = passed + 1
+        } catch(ex) {
+            print("  FAIL ✗ | " + name + ": " + ex)
+            failed = failed + 1
+            fails.append!(name + ": " + ex)
+        }
+    }
+
+    total_ms = (now() - t0)
+    print_sep("测试结果汇总（耗时 " + string(round(double(total_ms)/1000.0, 1)) + "s）")
+    print("通过: " + string(passed) + "/" + string(passed + failed))
+    if (failed > 0) {
+        print("失败项:")
+        for (f in fails) print("  ✗ " + f)
+    } else {
+        print("全部测试通过 ✓")
+    }
+    print_sep()
+
+    return failed == 0
+}
+
+// ── 执行测试 ──────────────────────────────────────────────────────────────────
+run_all_tests()

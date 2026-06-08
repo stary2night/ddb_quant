@@ -1,0 +1,185 @@
+def genDayKDataAndSaveToDFS(securityIdNum, startDate, endDate) {
+    securityId = lpad(string(1..securityIdNum), 6, "000000") $ SYMBOL
+	tradeDate = table(getMarketCalendar("CFFEX", startDate , endDate) as tradeDate)
+	// Use matrix and for loop way to generate simulated daily K line.
+	randStartOpen = double(int(randNormal(100, 30, size(securityId))))
+	openList = [randStartOpen]
+	for (day in tradeDate[1:]){
+			openList.append!(openList[size(openList)-1] + randNormal(0, 2, size(securityId)))
+	}
+	res = cj(table(securityId as securityId), tradeDate)
+	update res set open = round(flatten(openList.transpose()), 2)
+	update res set high = round(open + rand(0.2, size(res)), 2)
+	update res set low = round(high - rand(0.4, size(res)), 2)
+	update res set close = round(open + norm(0, 0.1, size(res)), 2)
+	update res set close = iif(close >= high, high, close)  // close should be less than high
+	update res set close = iif(close <= low, low, close)  // close should be greater than low
+	update res set volume = rand(100000, size(res))
+	update res set amount = round(close*volume, 2)
+	update res set vwap = round(close, 2)
+    if (existsDatabase("dfs://alphalensTutorial")) {
+        dropDatabase("dfs://alphalensTutorial")
+    }
+    db = database("dfs://alphalensTutorial", VALUE, `000001`000002)
+    pt = db.createPartitionedTable(res, "dayK", `securityId)
+    pt.append!(res)
+}
+
+// 生成模拟日 K 线
+genDayKDataAndSaveToDFS(securityIdNum=5000, startDate=2024.01.01, endDate=2024.12.31)
+
+// 观察日 K 线数据结构
+select top 100 * from loadTable("dfs://alphalensTutorial", "dayK")
+
+// securityId tradeDate	 open	high	low	    close	volume	amount	     vwap
+// 000001	  2024.01.02 109	109.16	109.15	109.15	52,221	5,699,922.15 109.15
+// 000001	  2024.01.03 107.41	107.44	107.08	107.43	65,895	7,079,099.85 107.43
+// 000001	  2024.01.04 107.81	107.92	107.69	107.69	60,790	6,546,475.1	 107.69
+// 000001	  2024.01.05 108.05	108.22	107.94	108.08	22,104	2,389,000.32 108.08
+// 000001	  2024.01.08 106.83	106.84	106.59	106.76	78,025	8,329,949	 106.76
+
+// 加载 Ta-lib 技术指标模组
+use ta
+go
+
+// 计算因子
+dayK = loadTable("dfs://alphalensTutorial", "dayK")
+rsi = select tradeDate as tradetime, securityId as symbol, "rsi" as factorname, ta::rsi(close, timePeriod=14) as value from dayK context by securityId
+cci = select tradeDate as tradetime, securityId as symbol, "cci" as factorname, ta::cci(high, low, close, timePeriod=14) as value from dayK context by securityId
+ppo = select tradeDate as tradetime, securityId as symbol, "ppo" as factorname, ta::ppo(close, fastPeriod=12, slowPeriod=26) as value from dayK context by securityId
+willr = select tradeDate as tradetime, securityId as symbol, "willr" as factorname, ta::willr(high, low, close, timePeriod=14) as value from dayK context by securityId
+
+// 观察因子结果
+select top 100 * from rsi where value is not null
+
+// tradetime	symbol	 factorname	   value
+// 2024.01.22	000001	 rsi	       54.46
+// 2024.01.23	000001	 rsi	       54.39
+// 2024.01.24	000001	 rsi	       52.64
+// 2024.01.25	000001	 rsi	       56.30
+// 2024.01.26	000001	 rsi	       62.42
+
+// 建立因子库
+def creatSingleModelDataBase(dbname, tbname) {
+	if (existsDatabase(dbname)) {
+		dropDatabase(dbname)
+	}
+	db = database(directory=dbname, partitionType=VALUE, partitionScheme=`factor1`factor2, engine="TSDB")
+	factorPt = db.createPartitionedTable(table = table(1:0, ["tradetime", "symbol", "factorname", "value"], [DATE, SYMBOL, SYMBOL, DOUBLE]), tableName=tbname, partitionColumns=["factorname"], sortColumns=[`tradetime])
+    return factorPt
+}
+
+// 创建因子数据库
+factorPt = creatSingleModelDataBase("dfs://alphalensTutorialFactor", "factor")
+
+// 写入因子库
+factorPt.append!(rsi)
+factorPt.append!(cci)
+factorPt.append!(ppo)
+factorPt.append!(willr)
+
+// 取出 RSI 因子数据
+factorPt = loadTable("dfs://alphalensTutorialFactor", "factor")
+RSI = select tradetime as date, symbol as asset, value as factor from factorPt where factorname = "rsi"
+
+// 观察 RSI 因子数据
+select top 100 * from RSI where factor is not null
+
+// date		  	asset	factor
+// 2024.01.22	000001	54.46
+// 2024.01.22	000002	53.10
+// 2024.01.22	000003	67.59
+// 2024.01.22	000004	61.27
+// 2024.01.22	000005	26.29
+
+// 准备收盘价数据
+dayKPt = loadTable("dfs://alphalensTutorial", "dayK")
+dayClose = select close from dayKPt pivot by tradeDate as date, securityId
+
+// 观察日 K 线数据
+select top 100 * from dayClose
+
+// tradeDate   000001  000002	000003  000004	000005
+// 2024.01.02  109.15  109.15	109.15  109.15	109.15
+// 2024.01.03  107.43  107.43	107.43  107.43	107.43
+// 2024.01.04  107.69  107.69	107.69  107.69	107.69
+// 2024.01.05  108.08  108.08	108.08  108.08	108.08
+
+// 加载 Alphalens 模组
+use alphalens 
+go
+
+// 获取中间分析结果
+cleanFactorAndForwardReturns = get_clean_factor_and_forward_returns(
+	factor=RSI,
+	prices=dayClose,
+    groupby=NULL,
+    binning_by_group=false, 
+    quantiles=5,  // 分5组
+    bins=NULL,  
+    periods=[1, 5, 10],  // 持仓周期
+    filter_zscore=NULL,  // 异常值过滤
+    groupby_labels=NULL,
+    max_loss=0.35,
+    zero_aware=false,
+    cumulative_returns=true  // 累计收益
+)
+
+// 观察单因子分析结果
+select top 100 date, asset, forward_returns_1D, forward_returns_5D, forward_returns_10D, factor, factor_quantile from cleanFactorAndForwardReturns
+
+// 为方便展示，此处仅保留四位小数
+// date			asset	forward_returns_1D	forward_returns_5D	forward_returns_10D	factor	 factor_quantile
+// 2024.01.22	000001	-0.0028				-0.0158				-0.0404				26.5229	 1
+// 2024.01.22	000002	-0.0045				-0.0754				-0.0734				27.2773	 1
+// 2024.01.22	000003	-0.0344				-0.0927				-0.0859				59.6302	 4
+// 2024.01.22	000005	0.0255				0.0378				0.056				67.2281	 5
+
+// 获取因子分析结果
+fullTearSheet = plot_create_full_tear_sheet(
+	factor_data=cleanFactorAndForwardReturns, 
+	long_short=true,  
+	group_neutral=false,
+	by_group=false  // 是否对每组分别进行分析
+)
+
+// 查看结果表层级关系
+for (key in fullTearSheet.keys()) {
+	print(key)
+	if (form(fullTearSheet[key]) == 5) {
+		for (subKey in fullTearSheet[key].keys()) {
+			print("    " + subKey)
+		}
+	}
+}
+
+// .
+// ├── plot_turnover_tear_sheet
+// │   ├── Mean_Factor_Rank_Autocorrelation
+// │   ├── Mean_Turnover
+// │   ├── autocorrelation
+// │   └── quantile_turnover
+// ├── plot_information_tear_sheet
+// │   ├── mean_monthly_ic
+// │   ├── ic_ts
+// │   ├── Information_Analysis
+// │   └── ic
+// ├── plot_returns_tear_sheet
+// │   ├── plot_cumulative_returns_1
+// │   ├── cumulative_factor_data
+// │   ├── cum_ret
+// │   ├── std_spread_quant
+// │   ├── returns_analysis
+// │   ├── mean_ret_spread_quant
+// │   ├── mean_quant_rateret_bydate
+// │   ├── mean_quant_ret_bydate
+// │   ├── factor_returns_
+// │   └── mean_quant_rateret
+// └── quantile_stats
+
+// 查看单因子多空收益率曲线
+plot_cumulative_returns_1 = fullTearSheet["plot_returns_tear_sheet"]["plot_cumulative_returns_1"]
+plot(plot_cumulative_returns_1.forward_returns_1D, plot_cumulative_returns_1.date)
+
+// 共享因子结果表，以便后续使用
+share(cleanFactorAndForwardReturns, `factor_data)

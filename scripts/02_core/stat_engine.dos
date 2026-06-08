@@ -1,0 +1,480 @@
+// =============================================================================
+// DDB-Quant: 绩效统计模块
+// 对应 auto_all: StatBase
+// 依赖: trade_calendar.dos, dfs://market
+// =============================================================================
+
+// ── 计算最大回撤（辅助函数）─────────────────────────────────────────────────
+def max_drawdown_(nav_series) {
+    if (size(nav_series) == 0) return 0.0
+    running_max = cummax(nav_series)
+    dds = nav_series / running_max - 1.0
+    return min(dds)
+}
+
+// ── 计算组合每日收益 ──────────────────────────────────────────────────────────
+// 对应 auto_all: StatBase::run_daily 的收益计算逻辑
+//
+// weights_panel: Table(date, symbol, weight) — T-1 日形成的持仓
+// 收益计算: r_portfolio(T) = Σ w(T-1, i) × r(T, i)
+//
+// bench_symbol: 基准指数代码（模拟数据用 mock300.IDX 或 mock500.IDX）
+def calc_portfolio_return(weights_panel, bench_symbol="mock300.IDX", start_date=NULL, end_date=NULL) {
+    quote = loadTable("dfs://market", "daily_quote")
+    idx_q = loadTable("dfs://market", "index_quote")
+
+    // 使用外部传入的日期范围（如月频回测时 weights 只覆盖部分日期），否则从 weights 推断
+    if (typestr(start_date) == "VOID" or isNull(start_date)) {
+        min_d = exec min(date) from weights_panel
+    } else {
+        min_d = [start_date]
+    }
+    if (typestr(end_date) == "VOID" or isNull(end_date)) {
+        max_d = exec max(date) from weights_panel
+    } else {
+        max_d = [end_date]
+    }
+    univ_syms = exec distinct symbol from weights_panel
+
+    // 计算个股日收益率
+    // 修复: 截断数据集时 context by symbol 后第一行 prev(close) 为 NULL，
+    // 导致截断点首日收益丢失。向前多取1个交易日，计算完后过滤回目标范围。
+    extended_min = temporalAdd(min_d[0], -1, "d")
+    stock_ret_raw = select date, symbol,
+                        close / prev(close) - 1.0 as ret
+                    from quote
+                    where symbol in univ_syms
+                    and date between extended_min : max_d[0]
+                    context by symbol
+    stock_ret = select * from stock_ret_raw where date >= min_d[0]
+
+    // 组合收益 = Σ(weight × ret)，按日聚合
+    // 用 lj(stock_ret 主表, weights)：stock_ret 覆盖全部交易日，月频时 weights 只覆盖部分日期
+    // weight 为 NULL 的日期（调仓日前或无持仓）收益按 0 计
+    joined = lj(stock_ret, weights_panel, `date`symbol)
+
+    port_ret = select date,
+                   sum(iif(isNull(weight), 0.0, weight) * iif(isNull(ret), 0.0, ret)) as portfolio_return,
+                   count(*) as n_holdings
+               from joined
+               group by date
+
+    // 基准收益（同样扩展下界1天避免首日 prev 为 NULL）
+    // 只取 date 和 benchmark_return 两列，避免 symbol 列干扰后续 join
+    bench_ret_raw = select date,
+                        close / prev(close) - 1.0 as benchmark_return
+                    from idx_q
+                    where symbol = symbol([bench_symbol])[0]
+                    and date between extended_min : max_d[0]
+                    context by symbol
+    bench_ret = select date, benchmark_return from bench_ret_raw where date >= min_d[0]
+
+    // 以 port_ret（已覆盖全交易日）为主表 lj 基准收益
+    result = lj(port_ret, bench_ret, `date)
+
+    // 处理基准收益缺失
+    update result set benchmark_return = iif(isNull(benchmark_return), 0.0, benchmark_return)
+
+    // 计算超额收益
+    update result set excess_return = portfolio_return - benchmark_return
+
+    return result
+}
+
+// ── 汇总绩效指标 ──────────────────────────────────────────────────────────────
+// 对应 auto_all: StatBase 汇总指标计算
+// 返回 dict：指标名 -> 指标值
+def calc_stats(daily_returns) {
+    rets        = exec portfolio_return  from daily_returns
+    bench_rets  = exec benchmark_return  from daily_returns
+    excess_rets = exec excess_return     from daily_returns
+
+    n_days  = size(rets)
+    if (n_days == 0) throw "calc_stats: daily_returns 为空"
+
+    n_years = double(n_days) / 252.0
+
+    // 净值曲线
+    nav        = cumprod(1.0 + rets)
+    excess_nav = cumprod(1.0 + excess_rets)
+
+    // 年化指标
+    ann_ret     = pow(last(nav),        1.0 / n_years) - 1.0
+    ann_exc     = pow(last(excess_nav), 1.0 / n_years) - 1.0
+    ann_vol     = std(rets) * sqrt(252.0)
+    ann_exc_vol = std(excess_rets) * sqrt(252.0)
+
+    // 夏普 & 信息比率
+    sharpe = iif(ann_vol < 1e-10, 0.0,
+                 mean(rets) / std(rets) * sqrt(252.0))
+    ir     = iif(ann_exc_vol < 1e-10, 0.0,
+                 mean(excess_rets) / std(excess_rets) * sqrt(252.0))
+
+    // 最大回撤
+    max_dd     = max_drawdown_(nav)
+    max_dd_exc = max_drawdown_(excess_nav)
+
+    // 卡玛比率
+    calmar = iif(abs(max_dd) < 1e-10, 0.0, ann_ret / abs(max_dd))
+
+    // 日胜率
+    win_rate = sum(rets > 0) / double(n_days)
+
+    // 月均收益
+    monthly_ann = pow(1.0 + mean(rets), 252.0) - 1.0
+
+    keys = ["年化收益率", "年化超额收益", "年化波动率", "年化超额波动",
+            "夏普比率", "信息比率", "最大回撤", "超额最大回撤",
+            "卡玛比率", "日胜率", "回测天数", "累计收益"]
+    vals = [ann_ret, ann_exc, ann_vol, ann_exc_vol,
+            sharpe, ir, max_dd, max_dd_exc,
+            calmar, win_rate, double(n_days), last(nav) - 1.0]
+
+    return dict(keys, vals)
+}
+
+// ── IC 分析 ───────────────────────────────────────────────────────────────────
+// 对应 auto_all: StatBase 的 IC 相关统计
+// 计算截面 Rank IC（Spearman 相关系数）
+def calc_ic(alpha_panel, periods=[1, 5, 10, 20]) {
+    quote = loadTable("dfs://market", "daily_quote")
+
+    min_d     = exec min(date) from alpha_panel
+    max_d     = exec max(date) from alpha_panel
+    univ_syms = exec distinct symbol from alpha_panel
+
+    // 计算各期前向收益（move 负步长实现前向偏移）
+    // 修复: 末尾截断导致最后 max_period 天的前向收益为 NULL，影响 IC 计算窗口。
+    // 向后多取20个交易日确保 move(close,-20) 能正常计算，ej 时自动对齐回 alpha_panel 日期范围。
+    extended_max = temporalAdd(max_d[0], 20, "d")
+    fwd_ret = select date, symbol,
+                  move(close, -1)  / close - 1.0 as fwd1,
+                  move(close, -5)  / close - 1.0 as fwd5,
+                  move(close, -10) / close - 1.0 as fwd10,
+                  move(close, -20) / close - 1.0 as fwd20
+              from quote
+              where symbol in univ_syms
+              and date between min_d[0] : extended_max
+              context by symbol
+
+    // 合并因子值与前向收益
+    joined = ej(alpha_panel, fwd_ret, `date`symbol)
+    joined = select * from joined
+             where not isNull(alpha_value)
+             and not isNull(fwd1)
+
+    // 截面 Rank IC（corr of ranks = Spearman）
+    ic_daily = select date,
+                   corr(rank(alpha_value), rank(fwd1))  as ic_1d,
+                   corr(rank(alpha_value), rank(fwd5))  as ic_5d,
+                   corr(rank(alpha_value), rank(fwd10)) as ic_10d,
+                   corr(rank(alpha_value), rank(fwd20)) as ic_20d
+               from joined
+               group by date
+
+    ic1  = exec ic_1d  from ic_daily
+    ic5  = exec ic_5d  from ic_daily
+    ic20 = exec ic_20d from ic_daily
+
+    std1  = std(ic1)
+    std5  = std(ic5)
+    std20 = std(ic20)
+
+    keys = ["IC均值(1d)", "IC标准差(1d)", "ICIR(1d)", "IC胜率(1d)",
+            "IC均值(5d)", "ICIR(5d)", "IC均值(20d)", "ICIR(20d)",
+            "IC衰减比(1d/20d)"]
+    vals = [mean(ic1), std1,
+            iif(std1  < 1e-10, 0.0, mean(ic1)  / std1),
+            sum(ic1 > 0) / double(size(ic1)),
+            mean(ic5),
+            iif(std5  < 1e-10, 0.0, mean(ic5)  / std5),
+            mean(ic20),
+            iif(std20 < 1e-10, 0.0, mean(ic20) / std20),
+            iif(abs(mean(ic20)) < 1e-10, 0.0, mean(ic1) / mean(ic20))]
+
+    return dict(keys, vals)
+}
+
+// ── 分层回测 ──────────────────────────────────────────────────────────────────
+// 对应 auto_all: StatBase 的分层统计（验证因子单调性）
+def calc_quantile_return(alpha_panel, n_groups=5) {
+    quote     = loadTable("dfs://market", "daily_quote")
+    min_d     = exec min(date) from alpha_panel
+    max_d     = exec max(date) from alpha_panel
+    univ_syms = exec distinct symbol from alpha_panel
+
+    // 截面分组（1=最低，n_groups=最高）
+    with_group = select date, symbol,
+                     int(ceil(rank(alpha_value, percent=true) * double(n_groups))) as group_id
+                 from alpha_panel
+                 where not isNull(alpha_value)
+                 context by date
+
+    // 计算次日收益
+    // 修复: 末尾截断时最后1天的 move(close,-1) 为 NULL，
+    // 向后多取1个交易日确保末尾分组收益完整。
+    extended_max = temporalAdd(max_d[0], 1, "d")
+    next_ret = select date, symbol,
+                   move(close, -1) / close - 1.0 as next_ret
+               from quote
+               where symbol in univ_syms
+               and date between min_d[0] : extended_max
+               context by symbol
+
+    joined = ej(with_group, next_ret, `date`symbol)
+    joined = select * from joined where not isNull(next_ret)
+
+    // 各组日均收益
+    group_ret = select date, group_id,
+                    avg(next_ret) as avg_return,
+                    count(*)      as n_stocks
+                from joined
+                group by date, group_id
+
+    // 各组年化超额（相对于等权）：按组聚合
+    group_summary = select group_id,
+                        avg(avg_return) * 252.0         as ann_return,
+                        std(avg_return) * sqrt(252.0)   as ann_vol,
+                        sum(avg_return > 0) / double(count(*)) as win_rate
+                    from group_ret
+                    group by group_id
+                    order by group_id
+
+    return dict(["daily", "summary"], [group_ret, group_summary])
+}
+
+// ── 换手率统计 ────────────────────────────────────────────────────────────────
+def calc_turnover(weights_panel) {
+    // 计算每日换手率 = Σ|w_t - w_{t-1}| / 2
+    // 注意：新进/出成分股的权重 prev = 0
+    prev_w = select date, symbol,
+                 move(weight, 1) as prev_weight
+             from weights_panel
+             context by symbol
+
+    joined = lj(weights_panel, prev_w, `date`symbol)
+
+    tvr = select date,
+              sum(abs(weight - iif(isNull(prev_weight), 0.0, prev_weight))) / 2.0 as turnover
+          from joined
+          group by date
+
+    avg_tvr = exec avg(turnover) from tvr
+    ann_tvr = avg_tvr[0] * 252.0
+
+    print("  日均换手率: " + string(round(avg_tvr[0] * 100, 2)) + "%" +
+          " | 年化换手率: " + string(round(ann_tvr * 100, 0)) + "%")
+    return tvr
+}
+
+// ── 月度收益矩阵 ──────────────────────────────────────────────────────────────
+// 生成类似基金月报的月度收益表格
+def calc_monthly_returns(daily_returns) {
+    // 先添加 year/month 列，再 group by 这两列（DolphinDB 不允许 group by 表达式同时出现在 select 的非聚合列）
+    tmp = select date, portfolio_return,
+              year(date)  as yr,
+              month(date) as mo
+          from daily_returns
+          order by date
+
+    rets_tbl = select
+                   yr, mo,
+                   prod(1.0 + portfolio_return) - 1.0 as monthly_ret
+               from tmp
+               group by yr, mo
+
+    // 转宽表（行=年，列=月）
+    pivot_tbl = exec monthly_ret
+                from rets_tbl
+                pivot by yr, mo
+
+    return pivot_tbl
+}
+
+// ── 打印绩效汇总 ──────────────────────────────────────────────────────────────
+def print_stats(stats, ic_stats=NULL) {
+    print_sep("回测绩效汇总")
+    print(format(stats["年化收益率"]   * 100, "0.00") + "% | 年化收益率")
+    print(format(stats["年化超额收益"] * 100, "0.00") + "% | 年化超额收益")
+    print(format(stats["年化波动率"]   * 100, "0.00") + "% | 年化波动率")
+    print(format(stats["夏普比率"],     "0.000")       + "  | 夏普比率")
+    print(format(stats["信息比率"],     "0.000")       + "  | 信息比率（IR）")
+    print(format(stats["最大回撤"]     * 100, "0.00") + "% | 最大回撤")
+    print(format(stats["超额最大回撤"] * 100, "0.00") + "% | 超额最大回撤")
+    print(format(stats["卡玛比率"],     "0.00")        + "  | 卡玛比率")
+    print(format(stats["日胜率"]       * 100, "0.0")  + "% | 日胜率")
+    print("  " + string(int(stats["回测天数"])) + " 个交易日")
+
+    if (typestr(ic_stats) != "VOID") {
+        print_sep("IC 分析")
+        print(format(ic_stats["IC均值(1d)"],  "0.0000") + " | IC均值（1日）")
+        print(format(ic_stats["ICIR(1d)"],    "0.000")  + " | ICIR（1日）")
+        print(format(ic_stats["IC胜率(1d)"] * 100, "0.0") + "% | IC胜率")
+        print(format(ic_stats["IC均值(5d)"],  "0.0000") + " | IC均值（5日）")
+        print(format(ic_stats["IC均值(20d)"], "0.0000") + " | IC均值（20日）")
+    }
+}
+
+// =============================================================================
+// 高性能绩效统计：合并行情查询
+// =============================================================================
+
+// ── 预加载绩效计算所需行情数据（供参数扫描共享复用）────────────────────────
+// 返回 dict：
+//   "price_data" → Table(date, symbol, ret, fwd1, fwd5, fwd10, fwd20)，含扩展边界
+//   "bench_ret"  → Table(date, benchmark_return)
+//
+def load_perf_data(univ_syms, bench_symbol, start_date, end_date) {
+    quote = loadTable("dfs://market", "daily_quote")
+    idx_q = loadTable("dfs://market", "index_quote")
+
+    extended_min = temporalAdd(start_date, -1, "d")
+    extended_max = temporalAdd(end_date,   20, "d")
+
+    raw = select date, symbol, close
+          from quote
+          where symbol in univ_syms
+          and date between extended_min : extended_max
+          order by symbol, date
+
+    price_data = select date, symbol,
+                     close / prev(close) - 1.0      as ret,
+                     move(close, -1)  / close - 1.0 as fwd1,
+                     move(close, -5)  / close - 1.0 as fwd5,
+                     move(close, -10) / close - 1.0 as fwd10,
+                     move(close, -20) / close - 1.0 as fwd20
+                 from raw
+                 context by symbol
+
+    // bench_symbol=NULL：benchmark 为 0（多空策略适用）
+    if (isNull(bench_symbol) or typestr(bench_symbol) == "VOID") {
+        trade_dates = get_trade_dates(start_date, end_date)
+        bench_ret   = table(trade_dates as date, take(0.0, size(trade_dates)) as benchmark_return)
+    } else {
+        bench_raw = select date,
+                        close / prev(close) - 1.0 as benchmark_return
+                    from idx_q
+                    where symbol = symbol([bench_symbol])[0]
+                    and date between extended_min : end_date
+                    context by symbol
+        bench_ret = select date, benchmark_return from bench_raw where date >= start_date
+    }
+
+    return dict(["price_data", "bench_ret"], [price_data, bench_ret])
+}
+
+// ── 合并行情查询的绩效统计 ────────────────────────────────────────────────────
+// preloaded: load_perf_data 的返回值（可选）。
+//   传入则直接复用，不再查询 dfs://market（参数扫描场景）
+//   不传则自动加载（单次回测场景，保持向后兼容）
+//
+def calc_perf_fast(weights_panel, bench_symbol="mock300.IDX", start_date=NULL, end_date=NULL, n_groups=5, preloaded=NULL) {
+
+    // ── 日期范围 ──────────────────────────────────────────
+    if (typestr(start_date) == "VOID" or isNull(start_date)) {
+        min_d = exec min(date) from weights_panel
+    } else {
+        min_d = [start_date]
+    }
+    if (typestr(end_date) == "VOID" or isNull(end_date)) {
+        max_d = exec max(date) from weights_panel
+    } else {
+        max_d = [end_date]
+    }
+    extended_max = temporalAdd(max_d[0], 20, "d")
+
+    // ── 加载或复用行情数据 ────────────────────────────────
+    if (typestr(preloaded) == "VOID") {
+        univ_syms = exec distinct symbol from weights_panel
+        loaded    = load_perf_data(univ_syms, bench_symbol, min_d[0], max_d[0])
+    } else {
+        loaded = preloaded
+    }
+    price_data = loaded["price_data"]
+    bench_ret  = loaded["bench_ret"]
+
+    // ── 1. 组合日收益 ─────────────────────────────────────
+    price_in_range = select * from price_data where date >= min_d[0] and date <= max_d[0]
+    joined_w = lj(price_in_range, weights_panel, `date`symbol)
+    port_ret = select date,
+                   sum(iif(isNull(weight), 0.0, weight) * iif(isNull(ret), 0.0, ret)) as portfolio_return,
+                   count(*) as n_holdings
+               from joined_w
+               group by date
+
+    daily_ret = lj(port_ret, bench_ret, `date)
+    update daily_ret set benchmark_return = iif(isNull(benchmark_return), 0.0, benchmark_return)
+    update daily_ret set excess_return    = portfolio_return - benchmark_return
+
+    // ── 2. 汇总绩效指标 ───────────────────────────────────
+    stats = calc_stats(daily_ret)
+
+    // ── 3. IC 分析 ────────────────────────────────────────
+    price_for_ic = select * from price_data where date >= min_d[0] and date <= extended_max
+    joined_ic = ej(weights_panel, price_for_ic, `date`symbol)
+    joined_ic = select * from joined_ic where not isNull(weight) and not isNull(fwd1)
+
+    ic_daily = select date,
+                   corr(rank(weight), rank(fwd1))  as ic_1d,
+                   corr(rank(weight), rank(fwd5))  as ic_5d,
+                   corr(rank(weight), rank(fwd10)) as ic_10d,
+                   corr(rank(weight), rank(fwd20)) as ic_20d
+               from joined_ic
+               group by date
+
+    ic1  = exec ic_1d  from ic_daily
+    ic5  = exec ic_5d  from ic_daily
+    ic20 = exec ic_20d from ic_daily
+    std1  = std(ic1)
+    std5  = std(ic5)
+    std20 = std(ic20)
+
+    ic_stats = dict(
+        ["IC均值(1d)", "IC标准差(1d)", "ICIR(1d)", "IC胜率(1d)",
+         "IC均值(5d)", "ICIR(5d)", "IC均值(20d)", "ICIR(20d)", "IC衰减比(1d/20d)"],
+        [mean(ic1), std1,
+         iif(std1  < 1e-10, 0.0, mean(ic1)  / std1),
+         sum(ic1 > 0) / double(size(ic1)),
+         mean(ic5),
+         iif(std5  < 1e-10, 0.0, mean(ic5)  / std5),
+         mean(ic20),
+         iif(std20 < 1e-10, 0.0, mean(ic20) / std20),
+         iif(abs(mean(ic20)) < 1e-10, 0.0, mean(ic1) / mean(ic20))]
+    )
+
+    // ── 4. 分层回测 ───────────────────────────────────────
+    with_group = select date, symbol,
+                     int(ceil(rank(weight, percent=true) * double(n_groups))) as group_id
+                 from weights_panel
+                 where not isNull(weight)
+                 context by date
+
+    price_for_q = select date, symbol, fwd1 as next_ret
+                  from price_data
+                  where date >= min_d[0]
+                  and date <= temporalAdd(max_d[0], 1, "d")
+
+    joined_q = ej(with_group, price_for_q, `date`symbol)
+    joined_q = select * from joined_q where not isNull(next_ret)
+
+    group_ret = select date, group_id,
+                    avg(next_ret) as avg_return,
+                    count(*)      as n_stocks
+                from joined_q
+                group by date, group_id
+
+    group_summary = select group_id,
+                        avg(avg_return) * 252.0                as ann_return,
+                        std(avg_return) * sqrt(252.0)          as ann_vol,
+                        sum(avg_return > 0) / double(count(*)) as win_rate
+                    from group_ret
+                    group by group_id
+                    order by group_id
+
+    return dict(
+        ["daily_returns", "stats", "ic_stats", "quantile"],
+        [daily_ret, stats, ic_stats, dict(["daily", "summary"], [group_ret, group_summary])]
+    )
+}
+
+print("✓ stat_engine.dos 加载完成")

@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+
+# Binary / large files
+*.zip
+*.pdf
+*.parquet
+*.sqlite
+
+# IDE
+.vscode/
+.idea/
+.claude/
+
+# Data (large, keep structure only)
+data/raw_cache/
+
+# OS
+.DS_Store
+Thumbs.db

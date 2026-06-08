@@ -1,0 +1,1189 @@
+module factorBacktest
+
+// Description: 该部分为常用的辅助类函数, 包含:
+//    * 表格去除含有空值的行： drop_null_row
+//    * 检查输入表列名： check_sub_columns , check_columns
+//    * 获取上期因子值: get_previous_factor
+
+// 表格去除含有空值的行
+def dropNullRow(table){
+    names = table.columnNames()
+    table_processed = <select * from table where each(isValid, _$$names).rowAnd()>.eval()
+
+    return table_processed
+}
+
+// 检查输入表列名
+// 检查varLst是否是table列名的子集（不考虑顺序）
+def checkSubColumns(table , varLst){
+    cols = table.columnNames()
+    missingVars = varLst[!(varLst in cols)]
+    if (missingVars.size() > 0) {
+        throw "varLst must be in the columns of table."
+    }
+}
+
+// 检查varLst是否是table的列（不考虑顺序）
+def checkColumns(table , varLst){
+    cols = table.columnNames()
+    if (not eqObj(cols.sort(),varLst.sort())) {
+        throw "varLst must be equal to the columns of table."
+    }
+}
+
+// 因子处理部分
+// 获取上一期因子值
+def getPreviousFactor(factor , dateName = `trade_date , startDate = 2020.01.01, endDate = 2021.01.01){
+
+    // dateName :string , 表示输入表中代表交易日期的列名，默认为 “trade_date”
+    checkSubColumns(factor , [dateName])
+    // 筛选交易日期
+    trade_dates = <select distinct(_$dateName) as _$dateName from factor where _$dateName >= startDate and _$dateName <= endDate>.eval()
+    // 生成交易日映射表：当前交易日与上一交易日的对应关系
+    td_mapping = <select _$dateName as this_trade_date, prev(_$dateName) as last_trade_date  from trade_dates.sortBy!(dateName)>.eval()
+    // 等值连接，关联上期因子数据
+    result = select * from ej(td_mapping,factor,"last_trade_date",dateName)
+    // 调整列名并过滤无效数据
+    if (dateName in result.columnNames()) result.dropColumns!([`last_trade_date , dateName])
+    else result.dropColumns!(`last_trade_date)
+    result.rename!(`this_trade_date , dateName)
+    // 去除空值
+    result_processed = dropNullRow(result)
+    return result_processed
+}
+
+// 根据数据频率映射到相应的年化因子
+def getMappingDct(freq=NULL){
+    if (objs(true).name.find("mapping_dct")==-1){
+        mapping_dct = syncDict(`DAILY`WEEKLY`MONTHLY, [252, 52, 12], `mapping_dct)
+    }
+    else{
+        mapping_dct = objByName("mapping_dct")
+    }
+
+    if (freq == NULL) return mapping_dct
+    else return mapping_dct[freq]
+}
+
+def checkPeriod(period){
+    period_lst = getMappingDct().keys()
+    if (!in(period ,period_lst)){
+        period_str = ",".join(period_lst)
+        throw "<ValueError> "+stringFormat("period must be in %A", period_str)
+    }
+    return
+}
+
+// 基准比较模块
+def compareLength(returns, benchmarkReturns){
+    if (size(returns) != size(benchmarkReturns)) {
+        throw "Length of returns must be equal to length of benchmarkReturns!"
+    }
+}
+
+// 输出ols中的结果
+defg outputOls(result, outputParameter){
+    // result 为一个字典（保存ols输出结果）
+    // outputParameter :string
+    outtable = result.RegressionStat
+    out = exec statistics from outtable where item = outputParameter
+    return out
+}
+
+// // 将嵌套字典转换为表格  
+def convertNestedDictToTable(backtestDct) {  
+    // 获取所有的指标名称（从任一组中获取）  
+    first_group_key = backtestDct.keys()[0]  
+    metric_names = backtestDct[first_group_key].keys().sort()  
+    num = count(backtestDct.keys())
+    // 获取所有组名  
+    groupnames = backtestDct.keys().sort()
+    groupnames_old = groupnames.strReplace("-","_")
+    schema = take(DOUBLE , num)
+    // 创建结果表格  
+    result_table = table(1:0, groupnames_old , schema)  
+    for(metric in metric_names){  
+        row_values = array(DOUBLE, 0)   // 用数值数组存值  
+        for(group in groupnames){  
+            value = backtestDct[group][metric]    
+            // 正确的空值检查和处理  
+            if (isNull(value)){  
+                row_values.append!(0.0)  
+            } else {  
+                row_values.append!(value)  
+            }  
+        }  
+            // 使用字典构建单行表并追加  
+    row_dict = dict(groupnames_old, row_values)  
+    temp_table = table(row_dict)  
+    result_table.append!(temp_table) 
+    }
+    result_table = table(metric_names as index , result_table)
+    return result_table  
+} 
+
+
+// 单期MAD法去极值
+def singleMadDel(factor, n){
+
+    // factor为只包含因子值的列向量
+    // 计算因子中位数与偏差
+    factor_med = median(factor)
+    new_median = abs(factor - factor_med).median()
+    // 找到上下界
+    dt_up = factor_med + n * new_median
+    dt_down = factor_med - n * new_median
+    // 超出上下界的值，赋值为上下界
+    result = clip(factor , dt_down , dt_up)
+
+    return result 
+}
+
+// 单期Sigma法去极值
+def singleSigmaDel(factor , n){
+
+    factor_mean = factor.mean()
+    factor_std = factor.std()
+    dt_up = factor_mean + n * factor_std
+    dt_down = factor_mean - n * factor_std
+    // 超出上下界的值，赋值为上下界
+    result = clip(factor , dt_down , dt_up)
+
+    return result
+}
+
+// 去极值
+def delOutlier(mutable factorTB, factorName, dateName , securityName, method, n, modify, startDate , endDate){
+
+    // factorTB: 因子值数据,格式为 trade_date,stock_code,factor1 ， factor2 ， ......
+    // factorName: string. 因子名称列表
+    // dateName: string. 表示表中表示交易日期的列名；
+    // securitname :string. 表示表中代表股票代码的列名；
+    // method: string. 去极值方式,可选参数为'mad'或'sigma',默认为mad
+    // n: float.去极值的n值.默认取值为3
+    // modify :bool.代表是否对原表进行修改；
+    joinCols = [dateName , securityName]
+    if (method == "mad"){
+        if (size(factorName) > 1){
+            result = <select _$dateName , _$securityName , each(singleMadDel{,n} , _$$factorName) as _$$factorName from factorTB where _$dateName >= startDate and_$dateName <= endDate context by _$dateName >.eval()
+        }
+        else{
+            result = <select _$dateName , _$securityName , singleMadDel(_$factorName,n) as _$factorName from factorTB where _$dateName >= startDate and _$dateName <=endDate context by _$dateName >.eval()
+        }
+        if (modify){
+            sqlDelete(factorTB , where = [<_$dateName >= startDate>, <_$dateName <= endDate>]).eval()
+            factorTB.append!(result).sortBy!(joinCols)
+        }
+        else{
+            return result
+        }
+    }
+    else if (method == "sigma"){
+        if (size(factorName) > 1){
+            result = <select _$dateName , _$securityName , each(singleMadDel{,n} , _$$factorName) as _$$factorName from factorTB where _$dateName >= startDate and_$dateName <= endDate context by _$dateName >.eval()
+        }
+        else{
+            result = <select _$dateName , _$securityName , singleMadDel(_$factorName,n) as _$factorName from factorTB where _$dateName >= startDate and _$dateName<= endDate context by _$dateName >.eval()
+        }
+        if (modify){
+            sqlDelete(factorTB , where = [<_$dateName >= startDate>, <_$dateName <= endDate>]).eval()
+            factorTB.append!(result).sortBy!(joinCols)
+        }
+        else{
+            return result
+        }
+    }
+    else {
+        throw "method must be mad or sigma"
+    }
+}
+
+// 单期因子数据zscore标准化
+def singleZscoreStandardize(mutable factor){
+
+    // factor: 只包含因子值的列,格式为 factor
+    factor_mean = factor.mean()
+    factor_std = factor.std()
+    result = (factor - factor_mean) \ factor_std
+
+    return result
+}
+
+// 单期因子数据排序标准化
+def singleRankStandardize(mutable factor){
+
+    // factor: 只包含因子值的列,格式为 factor
+    factor = factor.rank(tiesMethod = 'average')
+
+    return singleZscoreStandardize(factor)
+}
+
+// 标准化代码
+def standardize(mutable factorTB, factorName , dateName, securityName, method, modify, startDate , endDate){
+
+    // factorTB: 因子值数据,格式为 trade_date , stock_code , factor
+    // method: string.标准化方式，可选为'rank'（排序标准化）或者'zscore'（Z-score标准化）
+    joinCols = [dateName , securityName]
+    if (method == "rank"){
+        if (size(factorName) > 1){
+            result = <select _$dateName , _$securityName , each(singleRankStandardize , _$$factorName) as _$$factorName from factorTB where _$dateName >= startDate and _$dateName <= endDate context by _$dateName >.eval()
+        }
+        else{
+            result = <select _$dateName , _$securityName , singleRankStandardize(_$factorName) as _$factorName from factorTB where _$dateName >= startDate and _$dateName <= endDate context by _$dateName>.eval()
+        }
+        if (modify){
+            sqlDelete(factorTB , where = [<_$dateName >= startDate>, <_$dateName <= endDate>]).eval()
+            factorTB.append!(result).sortBy!(joinCols)
+        }
+        else{
+            return result 
+        }
+    }
+    else if (method == "zscore"){
+        if (size(factorName) > 1){
+            result = <select _$dateName , _$securityName , each(singleZscoreStandardize , _$$factorName) as _$$factorName from factorTB where _$dateName >= startDate and _$dateName <= endDate context by _$dateName >.eval()
+        }
+        else{
+            result = <select _$dateName , _$securityName , singleZscoreStandardize(_$factorName) as _$factorName from factorTB where _$dateName >= startDate and _$dateName <= endDate context by _$dateName >.eval()
+        }
+        if (modify){
+            sqlDelete(factorTB , where = [<_$dateName >= startDate>, <_$dateName <= endDate>]).eval()
+            factorTB.append!(result).sortBy!(joinCols)
+        }
+        else{
+            return result 
+        }
+    }
+    else {
+        throw "method must be rank or zscore"
+    }
+}
+
+// 对单期因子进行市值中性化
+def mktmvReg(mv , factor){
+    // factor: 只包含因子值的列,格式为 factor
+    // mv :市值 
+    model = ols(factor , mv , true , 2)
+    result = model[`Residual]
+    return result
+}
+
+// 市值中性化
+def mktmvNeutralize(mutable factorTB, factorName, mktmvTB , dateName , securityName, mvName, modify, startDate , endDate){
+
+    // factorTB, 格式为 trade_date, stock_code, factor
+    // factorName: string.因子名称
+    // mktmvTB: 股票流通市值表,格式为 trade_date,stock_code,mktmv.
+
+    // 检查输入数据
+    checkSubColumns(mktmvTB, [mvName])
+    // 合并两个数据表并进行市值中性化
+    factorTB_copy = <select * from factorTB where _$dateName >= startDate and _$dateName <= endDate>.eval()
+    mktmvTB_copy = <select * from mktmvTB where _$dateName >= startDate and _$dateName <= endDate>.eval()
+    joinCols = [dateName , securityName]
+    result_copy = ej(factorTB_copy , mktmvTB_copy , joinCols)
+    if (size(factorName) > 1){
+        result = <select _$dateName , _$securityName , each(partial(mktmvReg, _$mvName) , _$$factorName) as _$$factorName from result_copy context by _$dateName >.eval()
+    }
+    else{
+        result = <select _$dateName , _$securityName , mktmvReg( _$mvName,_$factorName)  as _$factorName from result_copy context by _$dateName >.eval()
+    }
+    if (modify){
+        sqlDelete(factorTB , where = [<_$dateName >= startDate>, <_$dateName <= endDate>]).eval()
+        factorTB.append!(result).sortBy!(joinCols)
+    }
+    else{
+        return result
+    }
+}
+
+// 对单期因子进行行业中性化
+def singleIndNeutralize(industryDummy,factor){
+
+    // factor, 因子值，格式为 factor
+    // industryDummy:行业哑变量
+    model = ols(factor , industryDummy, true ,2)
+    result = model[`Residual]
+    return result
+}
+
+// 对每期因子进行行业中性化
+def indNeutralize(mutable factorTB, factorName, industryTB , dateName, securityName , indName , modify ,startDate , endDate){
+
+    // factorTB: 因子值,格式为 trade_date , stock_code , factor
+    // factorName: string. 因子名称
+    // industryTB:  股票所属行业表, 格式为 trade_date, stock_code , industry
+    checkSubColumns(industryTB, [indName])
+    // 生成行业哑变量
+    factorTB_copy = <select * from factorTB where _$dateName >= startDate and _$dateName <= endDate>.eval()
+    industryTB_copy = <select * from industryTB where _$dateName >= startDate and _$dateName <= endDate>.eval()
+    ind_dummy = oneHot(industryTB_copy , indName)
+    joinCols = [dateName , securityName]
+    factor_ind = ej(factorTB_copy , ind_dummy , joinCols)
+    columnNamesGroup = factor_ind.columnNames()[(2+size(factorName)):]
+
+    if (size(factorName) > 1){
+        result = <select _$dateName , _$securityName from factor_ind>.eval()
+        for (name in factorName){
+            result_single = <select _$dateName , _$securityName , singleIndNeutralize(_$$columnNamesGroup ,_$name) as _$name from factor_ind context by _$dateName >.eval()
+            result = lj(result , result_single , joinCols)
+        }
+    }
+    else{
+        result = <select _$dateName, _$securityName, singleIndNeutralize(_$$columnNamesGroup, _$factorName) as _$factorName from factor_ind context by _$dateName >.eval()
+    }
+    if (modify){
+        sqlDelete(factorTB , where = [<_$dateName >= startDate>, <_$dateName <= endDate>]).eval()
+        factorTB.append!(result).sortBy!(joinCols)
+    }
+    else{
+        return result
+    }
+}
+
+// 中性化代码
+def neutralize(mutable factorTB,
+    factorName, 
+    mktmvTB, 
+    industryTB, 
+    dateName, 
+    securityName, 
+    mvName, 
+    indName, 
+    modify,
+    startDate, 
+    endDate){
+
+    // factorTB: 因子值, 格式为 trade_date , stock_code , factor
+    // mktmvTB: 股票流通市值表,格式为 trade_date , stock_code , mktmv.默认为NULL即不进行市值中性化
+    // industryTB: 股票所属行业表, 格式为 trade_date , stock_code , industry.默认为NULL即不进行行业中性化
+    if (!modify){
+        result = factorTB
+        if (!isVoid(mktmvTB)){
+            result = mktmvNeutralize(result , factorName, mktmvTB , dateName , securityName , mvName , modify , startDate , endDate)
+        }
+        if (!isVoid(industryTB)){
+            result = indNeutralize(result , factorName, industryTB , dateName , securityName , indName , modify , startDate , endDate)
+        }
+        return result
+    }
+    else{
+        if (!isVoid(mktmvTB)){
+            mktmvNeutralize(factorTB , factorName, mktmvTB , dateName , securityName , mvName , modify , startDate , endDate)
+        }
+        if (!isVoid(industryTB)){
+            indNeutralize(factorTB , factorName, industryTB , dateName , securityName ,indName, modify , startDate , endDate)
+        }
+    }
+}
+
+// 预处理代码
+def preprocess(mutable factor,
+    factorName, 
+    mktmvTB = NULL, 
+    industryTB = NULL, 
+    dateName = "trade_date", 
+    securityName = "stock_code", 
+    mvName = "mktmv", 
+    indName = "industry", 
+    delOutlierIf = true, 
+    standardizeIf = true, 
+    neutralizeIf = true, 
+    delOutlierMethod = "mad", 
+    standardizeMethod = "zscore", 
+    n = 3,
+    modify = false,
+    startDate = 2020.01.01,
+    endDate = 2021.01.01){
+
+    if (!modify){
+        result = factor
+        if (delOutlierIf){
+            result = delOutlier(result, factorName ,dateName ,securityName , delOutlierMethod, n ,modify , startDate , endDate)
+        }
+        if (standardizeIf){
+            result = standardize(result, factorName ,dateName , securityName ,standardizeMethod , modify , startDate , endDate)
+        }
+        if (neutralizeIf){
+            result = neutralize(result, factorName,  mktmvTB, industryTB ,dateName ,securityName , mvName , indName , modify , startDate , endDate)
+        }
+        return result
+    }
+    else{
+        if (delOutlierIf){
+            delOutlier(factor, factorName , dateName ,securityName , delOutlierMethod,n , modify , startDate , endDate)
+        }
+        if (standardizeIf){
+            standardize(factor, factorName ,dateName , securityName ,standardizeMethod , modify , startDate , endDate)
+        }
+        if (neutralizeIf){
+            neutralize(factor, factorName, mktmvTB, industryTB , dateName ,securityName , mvName , indName , modify ,startDate , endDate)
+        }
+    }
+}
+
+
+// Description:
+//    该部分主要包括因子回测模块，包含:
+//    * 净值曲线计算:net_value
+//    * 历史最大净值计算:previous_peak
+//    * 回撤序列计算:drawdown
+//    * 计算最大回撤:max_drawdown
+//    * 年化收益率计算:annualized_return
+//    * 年化波动率计算:annualized_volatility
+//    * 年化夏普比率计算:annualized_sharpe
+//    * 计算年化超额收益率: er_annual_return
+//    * 计算超额收益的年化波动率: er_annual_volatility
+//    * 计算信息比率: information_ratio
+//    * 计算超额收益的最大回撤: er_max_drawdown
+//    * 计算策略相对于基准的胜率: winrate
+//    * 输出回测指标: get_backtest_result
+
+
+// 计算净值曲线
+def netValue(returns) {
+    return cumprod(1 + returns)
+}
+
+// 计算历史最大净值
+def previousPeak(returns) {
+    nv = netValue(returns)
+    return cummax(nv)
+}
+
+// 计算回撤序列
+def drawdown(returns){
+    nv = netValue(returns)
+    previousPeaks = previousPeak(returns)
+    // 回撤= 1 - 净值现值 \ 历史最大净值 , 单位为%
+    return (1 - nv \ previousPeaks) * 100
+}
+
+// 计算最大回撤
+def maxDrawdownNew(returns){
+    dd = drawdown(returns)
+    return max(dd) // 直接取回撤序列的最大值
+}
+
+// 计算年化收益率
+def annualizedReturn(returns, period="DAILY") {
+    checkPeriod(period)
+    // 获取年化因子
+    ann_factor = getMappingDct(period)
+    // 交易日数量
+    n = returns.size()
+    // 计算净值终值
+    nv = netValue(returns)
+    final_value = last(nv)
+    // 计算年化收益率 ， 单位为%
+    return 100 * (pow(final_value, ann_factor \ n) - 1)
+}
+
+// 计算年化波动率，即标准差*sqrt(ann_factor)
+def annualizedVolatility(returns, period="DAILY"){
+    checkPeriod(period)
+    // 获取年化因子
+    ann_factor = getMappingDct(period)
+    return 100 * stdp(returns) * sqrt(ann_factor)
+}
+
+// 计算年化夏普比率,年化夏普=(年化收益率-无风险收益率) \ 年化波动率
+def annualizedSharpe(returns, rf=0, period="DAILY"){
+    checkPeriod(period)
+    // rf 为无风险收益率 , 默认为0
+    ann_ret = annualizedReturn(returns, period)
+    ann_vol = annualizedVolatility(returns, period)
+    return (ann_ret \ 100 - rf) \ (ann_vol \ 100)
+}
+
+// 计算年化超额收益率:即(1+年化策略收益率)\(1+年化基准收益率)-1
+def erAnnualReturn(returns, benchmarkReturns, period="DAILY"){
+    checkPeriod(period)
+    compareLength(returns, benchmarkReturns)
+    str_ann_ret = annualizedReturn(returns, period) \ 100
+    benchmark_ann_ret = annualizedReturn(benchmarkReturns, period) \ 100
+    er_ann_ret = 100 * ((1 + str_ann_ret) \ (1 + benchmark_ann_ret) - 1)
+    return er_ann_ret
+}
+
+// 计算超额收益的年化波动率
+def erAnnualVolatility(returns, benchmarkReturns, period="DAILY"){
+    checkPeriod(period)
+    compareLength(returns, benchmarkReturns)
+    er_ret = returns - benchmarkReturns
+    er_ann_vol = annualizedVolatility(er_ret, period)
+    return er_ann_vol
+}
+
+// 计算信息比率, 即超额年化收益率\超额收益标准差
+def informationRatio(returns, benchmarkReturns, period="DAILY"){
+    checkPeriod(period)
+    compareLength(returns, benchmarkReturns)
+    er_ann_ret = erAnnualReturn(returns, benchmarkReturns, period=period)
+    er_ann_vol = erAnnualVolatility(returns, benchmarkReturns, period=period)
+    return er_ann_ret \ er_ann_vol
+}
+
+// 计算超额收益的最大回撤
+def erMaxDrawdown(returns, benchmarkReturns){
+    compareLength(returns, benchmarkReturns)
+    // 计算策略和基准的净值,再计算超额收益的净值
+    str_nv = cumprod(1 + returns)
+    benchmark_nv = cumprod(1 + benchmarkReturns)
+    er_nv = str_nv \ benchmark_nv
+    // 历史最大净值
+    er_prev_peaks = cummax(er_nv)
+    // 回撤
+    er_dd = 100 * (1 - er_nv \ er_prev_peaks)
+    er_mdd = max(er_dd)
+    return er_mdd
+}
+
+// 计算策略相对于基准的胜率
+def winRate(returns, benchmarkReturns){
+    compareLength(returns, benchmarkReturns)
+    er_ret = returns - benchmarkReturns
+    rate = 100.0 * sum(er_ret > 0) \ size(er_ret)
+    return rate
+}
+
+// 输出回测指标. 包含年化收益率、年化波动率、夏普比率、最大回撤等
+def getBacktestResult(returns , rf=0 , benchmarkReturns=NULL, period="DAILY"){
+    // 保存结果
+    dct = dict(STRING , ANY)
+    dct["年化收益率(%)"] = annualizedReturn(returns, period)
+    dct["年化波动率(%)"] = annualizedVolatility(returns, period)
+    dct["夏普比率"] = annualizedSharpe(returns, rf, period)
+    dct["最大回撤(%)"] = maxDrawdownNew(returns)
+    if (!isVoid(benchmarkReturns)) { 
+        dct["超额年化收益率(%)"] = erAnnualReturn(returns, benchmarkReturns, period=period)
+        dct["超额年化波动率(%)"] = erAnnualVolatility(returns, benchmarkReturns, period=period)
+        dct["信息比率"] = informationRatio(returns, benchmarkReturns, period)
+        dct["相对基准胜率(%)"] = winRate(returns, benchmarkReturns)
+        dct["超额收益最大回撤(%)"] = erMaxDrawdown(returns, benchmarkReturns)        
+    }
+    return dct
+}
+
+
+// Description: 
+//       该部分主要为因子分析模块, 包含
+//     * 计算因子IC序列: get_factor_ic
+//     * Newywest-T计算: newy_west_test
+//     * 分析因子IC: analysis_factor_ic
+//     * 计算因子收益率经风险调整后的Alpha和t值: risk_adj_alpha
+//     * Fama-Macbeth回归: fama_macbeth_reg
+
+
+// 计算因子IC序列
+def getFactorIc(factor, ret, factorName , dateName = "trade_date" , securityName = "stock_code", retName = "ret_value" , startDate = 2020.01.01, endDate = 2021.01.01){
+
+    // factor: 未提前的因子数据 , 格式为 trade_date,stock_code,factor
+    // ret: 收益率序列 , 格式为 trade_date , stock_code , ret_value
+    // factorName: 因子名称
+
+    prev_factor = getPreviousFactor(factor , dateName , startDate, endDate)
+    ret_copy = <select * from ret where _$dateName >= startDate and _$dateName <= endDate>.eval()
+    joinCols = [dateName , securityName]
+    processed_factor = ej(prev_factor , ret_copy , joinCols)
+    correlation = <select _$dateName , corr(_$factorName , _$retName) as IC , spearmanr(_$factorName , _$retName) as Rank_IC from processed_factor group by _$dateName>.eval()
+    return correlation
+}
+
+// Newey-West 修正函数
+def neweyWestCorrection(x, y , maxLags){
+
+    // maxLags 为滞后阶数
+
+    // ols 参数估计
+    XTX_inv = inverse( transpose(x) ** x )
+    beta = XTX_inv ** transpose(x) ** y
+    residuals = y - x ** beta
+    // 计算S矩阵
+    S = matrix(DOUBLE , shape(x)[1] , shape(x)[1])
+    // 计算异方差部分
+    n = count(x[,0])
+
+    cal_product0 = def (x,residuals,n,t){
+        x_t = x[t , ]
+        return pow(residuals[t , ] , 2 )[0,0] * transpose(x_t) ** x_t
+    }
+    
+    S = S + (1 \ n) * sum(peach(cal_product0{x,residuals,n,}, 0 .. (n-1)))
+
+    cal_product = def (x,residuals,n,i,t){
+        x_t = x[t , ]
+        x_t_lag = x[t-i , ]
+        // 计算自相关乘积
+        return  (residuals[t , ] ** residuals[t-i , ])[0,0] * (transpose(x_t_lag) ** x_t + transpose(x_t) ** x_t_lag)
+    }
+
+    for(i in 1 .. maxLags){    // i=1
+        weight = 1 - i \ (maxLags + 1) // 权重递减
+        products = peach(cal_product{x,residuals,n,i,}, i .. (n-1))
+        S = S + (1 \ n) * weight * sum(products)
+    }
+
+    // 修正协方差矩阵
+    cov_matrix = n * XTX_inv ** S ** XTX_inv
+    std_errors = sqrt(diag(cov_matrix))
+    t_stats = beta \ std_errors
+    // 计算p值（双侧检验）
+    p_value = 2 * (1 - cdfStudent((n - 1) , abs(t_stats[0,0])))
+
+    result = dict(STRING,ANY)
+    result["beta"] = beta[0,0]
+    result["标准误"] = std_errors[0,0]
+    result["t统计量"] = t_stats[0,0]
+    result["p值"] = p_value
+
+    return result
+}
+
+
+// 计算收益率均值并输出Newywest-t统计量和p值
+def neweyWestTest(arr, factorName = "factor", maxLags = NULL){
+
+    // arr:收益率序列
+    // factorName: string. 因子名称, 默认为'factor'
+    // maxLags: int. 滞后阶数. 默认为NULL
+
+    if (isVoid(maxLags)){
+        T = size(arr)
+        maxLags_copy = floor(4 * pow((T \ 100) , (2 \ 9)))
+    }
+    else{
+        maxLags_copy = maxLags
+    }
+    // 解释变量
+    arr_copy = arr.dropna()
+    constant = take(1 , count(arr_copy))
+
+    result = neweyWestCorrection(matrix(constant) , matrix(arr_copy) , maxLags_copy)
+
+    dct = dict(STRING,ANY)
+    dct["ret_mean(%)"] = mean(arr) * 100
+    dct["t-value"] = result["t统计量"]
+    dct["p_value"] = result["p值"]
+
+    return dct
+}
+
+// 分析单因子IC
+def analysisFactorIc(factor, ret, factorName , dateName = "trade_date" , securityName = "stock_code", retName = "ret_value", startDate = 2020.01.01, endDate = 2021.01.01){
+
+    ic_result = getFactorIc(factor, ret, factorName , dateName , securityName , retName , startDate ,endDate)
+
+    dct = dict(STRING,ANY)
+    dct[`因子名称] = factorName
+    dct[`IC均值] = mean(ic_result[`IC])
+    dct[`IC标准差] = std(ic_result[`IC])
+    dct[`IR] = dct[`IC均值] \ dct[`IC标准差]
+    dct["IC>0的比例(%)"] = 100 * count(ic_result[ic_result.IC > 0]) \ count(ic_result)
+    dct["IC>0.03的比例(%)"] = 100 * count(ic_result[ic_result.IC > 0.03]) \ count(ic_result)
+    dct["Rank_IC均值"] = mean(ic_result[`Rank_IC])
+    dct["Rank_ICIR"] = std(ic_result[`Rank_IC])
+
+    return dct
+}
+
+// 计算因子收益率经风险调整后的Alpha和t值
+def riskAdjAlpha(factorRet, riskFactorRet , factorName , maxLags=NULL , dateName = "trade_date"){
+
+    // factorRet: 待检测因子收益率序列
+    // riskFactorRet: 风险因子收益率矩阵
+    // maxLags: int. 滞后阶数. 默认为NULL, 即floor(4*(T/100)**(2/9))
+    riskFactorRet_copy = riskFactorRet
+    risk_factorNameLst = columnNames(riskFactorRet_copy.dropColumns!(dateName))
+    ret_all = ej(factorRet , riskFactorRet , dateName)
+    // 加入常数项进行回归
+    riskFactorRet_x = <select 1 as constant , _$$risk_factorNameLst from ret_all>.eval()
+    factorRet_y = <select _$factorName from ret_all>.eval()
+
+    if (isVoid(maxLags)){
+        T = size(ret_all)
+        maxLags_copy = floor(4 * pow((T \ 100) , (2 \ 9)))
+    }
+    else{
+        maxLags_copy = maxLags
+    }
+    dct = neweyWestCorrection(matrix(riskFactorRet_x) , matrix(factorRet_y) , maxLags_copy)
+    // 风险调整的alpha 与 t值
+    alpha = dct["beta"][0]
+    alphat = alpha \ dct["标准误"][0]
+
+    return alpha , alphat
+}
+
+// Fama-Macbeth回归
+def famaMacbethReg(ret, factor, rf, factorNameLst, regressionStep = false , dateName = "trade_date" , securityName = "stock_code" , retName = "ret_value", startDate = 2020.01.01, endDate = 2021.01.01){
+
+    // ret:股票收益率数据, 格式为trade_date, stock_code, ret_value
+    // factor: 因子数据, 格式为trade_date, stock_code, factorName1 , factorName2 ...
+    // rf :无风险收益率，默认为0;
+    // factorNameLst: 因子变量名列表。输入格式为列表[factorName1, factorName2, …, factorNamem]
+    // regressionStep , bool , 表示是否使用两步回归方法，默认为false，即将因子值视为因子暴露或直接传入因子暴露,只使用第二步回归
+    // 返回平均观测值数量,和R-square,  因子对应的Newey-West调整 t值,估计参数
+
+    checkColumns(ret, [dateName , securityName , retName])
+    checkColumns(factor, [dateName , securityName] join factorNameLst)
+    // 因子数据提前一期
+    prev_factor = getPreviousFactor(factor , dateName , startDate , endDate)
+    // 合并数据
+    joinCols = [dateName , securityName]
+    ret_copy = <select * from ret where _$dateName >= startDate and _$dateName <= endDate>.eval()
+    reg = ej(ret_copy , prev_factor , joinCols)
+    name_lst = ["constant"] join factorNameLst
+
+    if (regressionStep) {
+        // 第一步，通过时间序列回归得到因子暴露
+        factor_exposure = <select  ols(_$retName - rf , _$$factorNameLst , intercept=true) as _$$name_lst from reg group by _$securityName>.eval()
+        exposure_name_lst = each(name -> "factor_exposure_" +string(name) , factorNameLst)
+        factor_exposure = factor_exposure.rename!(factorNameLst , exposure_name_lst)
+        ret_value_exposure = ej(reg , factor_exposure , securityName)
+    }
+    else{
+        exposure_name_lst = factorNameLst
+        ret_value_exposure = reg
+    }
+    // 第二步，在每个时间 t 上进行一次截面回归
+    visk_price = <select ols(_$retName - rf , _$$exposure_name_lst , intercept=true) as _$$name_lst from ret_value_exposure group by _$dateName>.eval()
+
+    // 输出R-square 与 observations 的值
+    R_square = <select outputOls(ols(_$retName , _$$exposure_name_lst , intercept=true , mode = 2) , outputParameter=`R2 ) as R2 from ret_value_exposure group by _$dateName>.eval()
+    obs = <select outputOls(ols(_$retName , _$$exposure_name_lst , intercept=true , mode = 2) , outputParameter=`Observations ) as Observations from ret_value_exposure group by _$dateName>.eval()
+
+    // 第二阶段的系数可能存在自相关 ， 需要用newey-west 调整计算标准误
+    T = count(visk_price)
+    maxLags = floor(4 * pow((T \ 100) , (2 \ 9)))
+    constant = take(1 , T)
+    // 保存结果
+    result = dict(STRING , ANY)
+    for (name in factorNameLst){
+        result[name] = neweyWestCorrection(matrix(constant) ,matrix(visk_price[name]), maxLags)
+    }
+    result["R-Square"] = mean(R_square[`R2])
+    result["Average_Obs"] = mean(obs[`Observations])
+    return result
+}
+
+
+// Description:
+//      该部分主要为分组计算模块，包括：
+//     * 计算因子分组：get_stock_group
+//     * 计算分组收益率：get_groupRet
+//     * 计算各组收益率的回测指标：get_groupRet_backtest
+//     * 计算序贯排序双分组收益率均值：double_sort_mean
+//     * 计算序贯排序双分组的回测指标：double_sort_backtest
+
+
+// 根据因子值大小进行排序
+def getStockGroup(factorDF, factorName, nGroups = 5 , dateName = "trade_date" , securityName = "stock_code"){
+    col_lst = [dateName, securityName, factorName]
+    checkSubColumns(factorDF, col_lst)
+    factor_group_name = factorName + "_group"
+    
+    GroupColNames = "\"Group"+string(1..nGroups-1)+"\""
+
+    Quantiles = (cutPoints(1..100,5)-1)[1:nGroups]
+    factor_group_code = "case "
+    for (i in 0:nGroups){
+        if (i==nGroups-1){
+            factor_group_code = factor_group_code + "else "+ GroupColNames[i]
+        }
+        else{
+            factor_group_code = factor_group_code + "when " + factorName + "<=" +"percentile("+factorName+", "+string(Quantiles[i])+") then " + GroupColNames[i] +" "
+        }
+    }
+    factor_group_code += " end"
+
+    // 构造select *,case when的语句
+    sqlCode = sql(select = sqlCol("*") <- sqlColAlias(parseExpr(factor_group_code),factor_group_name), from =factorDF, groupBy=sqlCol(dateName), groupFlag=0)
+    
+    return sqlCode.eval()
+}
+
+def getFactorRet(groupRet, nGroups){
+    // 多空因子收益
+    long_group_name = "Group" + string(nGroups - 1)
+    short_group_name = "Group0"
+    long_groupRet = groupRet[long_group_name]
+    short_groupRet = groupRet[short_group_name]
+    factorRet = long_groupRet - short_groupRet
+    return factorRet
+}
+
+// 计算分组收益率
+def getGroupRet(factorDF, retDF, factorName, nGroups, mktmvDF=NULL , dateName = "trade_date" , securityName = "stock_code" , retName = "ret_value", mvName = "mktmv" , startDate = 2020.01.01, endDate = 2021.01.01){
+    factor_col_lst = [dateName, securityName, factorName]
+    ret_col_lst = [dateName, securityName, retName]
+    checkColumns(factorDF, factor_col_lst)
+    checkColumns(retDF, ret_col_lst)
+    retTB = <select * from retDF where _$dateName >= startDate and _$dateName <= endDate>.eval()
+    // 提前一期
+    prev_factorDF = getPreviousFactor(factorDF,dateName,startDate,endDate)
+    // 拼接
+    joinCols = [dateName , securityName]
+    df = ej(prev_factorDF, retTB, joinCols)
+    if (not mktmvDF.isVoid()){
+        checkColumns(mktmvDF, [dateName, securityName, mvName])
+        prev_mktmvDF = getPreviousFactor(mktmvDF ,dateName , startDate , endDate )
+    }
+    else{
+        prev_mktmvDF = <select _$dateName, _$securityName from df>.eval()
+        prev_mktmvDF[mvName] = 1
+    }
+    getGroupWeightRet = defg (mktmv, ret_value){
+        return wsum(mktmv \ mktmv.sum() , ret_value)
+    }
+
+    df = getStockGroup(df, factorName, nGroups , dateName , securityName)
+    df = ej(df, prev_mktmvDF, joinCols)
+
+    // 分组计算收益率
+    group_name = factorName + "_group"
+    groupRet = <select getGroupWeightRet(_$mvName , _$retName) as _$retName from df group by _$dateName, _$group_name>.eval()
+    groupRet = <select _$retName from groupRet pivot by _$dateName, _$group_name>.eval()
+
+    // 计算多空收益率
+    groupRet["H-L"] = getFactorRet(groupRet, nGroups)
+    return groupRet
+}
+
+// 计算各组收益率的回测指标
+def getGroupRetBacktest(groupRet, rf=0.0, benchmark=NULL, period="DAILY" , dateName = "trade_date" , retName = "ret_value"){
+
+    // groupRet: 各组收益率, 包含各组收益率的时间序列
+    // rf: float. 无风险收益率, 默认为0
+    // benchmark: 基准收益率数据，格式为trade_date, ret_value
+    // period: str. 指定数据频率有DAILY, WEEKLY, MONTHLY三种, 默认为DAILY
+    benchmark_copy = benchmark
+    groupRet_copy = groupRet
+    if (!isVoid(benchmark)){
+        checkColumns(benchmark_copy, [dateName , retName])
+        benchmark_copy = benchmark_copy.rename!(retName , `benchmark)
+        groupRet_copy = ej(groupRet_copy , benchmark_copy , dateName)
+        benchmark_ret = groupRet_copy["benchmark"]
+        benchmark_ret = benchmark_ret.rename!(retName)
+    }
+    else {
+        benchmark_ret = NULL
+    }
+    columns = groupRet_copy.columnNames()[1:]
+    // 保存结果
+    backtestDct = dict(STRING , ANY)
+    for (col in columns){
+        res_dct = getBacktestResult(groupRet_copy[col] , rf , benchmark_ret , period)
+        backtestDct[col] = res_dct
+    }
+    return backtestDct
+}
+
+// 单分组下的因子分析
+def analysisGroupRet(factorTB , retTB , factorName , nGroups , mktmvDF = NULL , rf = 0.0 , benchmark = NULL , period = "DAILY" , dateName = "trade_date" , securityName = "stock_code" , retName = "ret_value", mvName = "mktmv" , startDate = 2020.01.01, endDate = 2021.01.01){
+
+    // factorTB: 未提前的因子数据，格式为 trade_date, stock_code, factorName
+    // retTB: 收益率数据，格式为 trade_date, stock_code, ret
+    // factorName: string.因子名称
+    // nGroups: int.分组数量.
+    // mktmvDF: 市值数据.格式为 trade_date, stock_code, mktmv. 默认为None，即等权
+    // rf: float.无风险收益率, 默认为0
+    // benchmark: 基准收益率数据，格式为trade_date, ret
+    // period: string. 指定数据频率有DAILY, WEEKLY, MONTHLY三种, 默认为DAILY
+
+    groupRet = getGroupRet(factorTB, retTB, factorName, nGroups, mktmvDF , dateName , securityName , retName , mvName , startDate , endDate)
+    // 回测指标计算
+    backtestDct = getGroupRetBacktest(groupRet, rf, benchmark, period , dateName , retName)
+    // 时间标签
+    time_idx = date(groupRet[dateName])
+    factorRet = groupRet["H-L"]
+    if (isVoid(mktmvDF)){
+        weight_name = "等权"
+    }
+    else{
+        weight_name = "市值加权"
+    }
+    // 分组净值曲线
+    groupRet = groupRet.dropColumns!("H-L")
+    x_plot = time_idx
+    columns = groupRet.columnNames()[1:]
+    y_plot = each(cumprod, 1 + groupRet[columns])
+    plot_title = "因子" + factorName + "分组净值曲线(" + weight_name + ")"
+    
+    // 因子多空净值曲线
+    factor_cumret = (1 + factorRet).cumprod() - 1
+    x_plot_new = time_idx
+    y_plot1 = 100 * factorRet
+    y_plot2 = 100 * factor_cumret
+    rename!(y_plot1 , "因子多空收益率(%)")
+    rename!(y_plot2 , "因子累计多空收益率(%)")
+    plot_title_new = "因子" + factorName + "多空收益曲线(" + weight_name + ")"
+    plot_tb = table(y_plot1 , y_plot2)
+
+    backtestDct = convertNestedDictToTable(backtestDct)
+    
+    return backtestDct , y_plot , x_plot , plot_title , plot_tb , x_plot_new , plot_title_new
+}
+
+// 获取序贯排序双分组情况
+def getDoubleSortGroup(factor1TB, factor2TB, factor1Name, factor2Name, nGroups1, nGroups2 , dateName = "trade_date" , securityName = "stock_code"){
+
+    // factor1TB: 未提前的因子数据，格式为 trade_date, stock_code, factor1Name
+    // factor2TB: 未提前的因子数据，格式为 trade_date, stock_code, factor2Name
+    // factor1Name: string.因子1名称
+    // factor2Name: string.因子2名称
+    // nGroups1: int.对因子1分组数量.
+    // nGroups2: int.对因子2分组数量.
+
+    checkColumns(factor1TB, [dateName, securityName, factor1Name])
+    checkColumns(factor2TB, [dateName, securityName, factor2Name])
+    joinCols = [dateName , securityName]
+    factorTB = ej(factor1TB , factor2TB , joinCols)
+    // 对 factorTB 中的 factorName 进行分组，并进行标记
+    factorTB = getStockGroup(factorTB, factor1Name , nGroups1 , dateName , securityName)
+    // 再按照trade_date, factor1_group进行分组
+    factorTB = getStockGroup(factorTB, factor2Name , nGroups2 , dateName , securityName)
+
+    return factorTB
+}
+
+def getGroupWeightRet(mktmv , ret){
+    weight = mktmv \ sum(mktmv)
+    return sum(weight * ret)
+}
+
+// 计算序贯排序双分组的收益率
+def getDoubleSortGroupRet(factor1TB, factor2TB, retTB, factor1Name, factor2Name, nGroups1, nGroups2, mktmvTb=NULL , dateName = "trade_date" , securityName = "stock_code" , retName = "ret_value" , mvName = "mktmv" , startDate = 2020.01.01, endDate = 2021.01.01){
+    // factor1TB: 未提前的因子数据，格式为 trade_date, stock_code, factor1Name
+    // factor2TB: 未提前的因子数据，格式为 trade_date, stock_code, factor2Name
+    // retTB:收益率数据，格式为 trade_date, stock_code, ret
+    // factor1Name: string.因子1名称
+    // factor2Name: string.因子2名称
+    // nGroups1: int.对因子1分组数量.
+    // nGroups2: int.对因子2分组数量.
+    // mktmvTb: 默认为 NULL ，即等权未提前的市值数据.格式为 trade_date, stock_code, mktmv
+
+    checkColumns(retTB, [dateName , securityName , retName])
+    mktmvDF_copy = mktmvTb
+    // 获取双分组结果，并提前一期
+    factorTB_new = getDoubleSortGroup(factor1TB , factor2TB , factor1Name , factor2Name , nGroups1 , nGroups2 , dateName , securityName)
+    factorTB_new = getPreviousFactor(factorTB_new , dateName , startDate , endDate)
+
+    // 计算分组收益
+    joinCols = [dateName , securityName]
+    tb = ej(factorTB_new , retTB , joinCols)
+    if (!isVoid(mktmvTb)){
+        checkColumns(mktmvTb, [dateName , securityName , mvName])
+        mktmvDF_copy = getPreviousFactor(mktmvDF_copy , dateName , startDate , endDate)
+    }
+    else{
+        mktmvDF_copy = <select _$dateName , _$securityName , 1 as _$mvName from tb>.eval()
+    }
+
+    // 计算分组
+    tb = ej(tb , mktmvDF_copy , joinCols)
+    // 分组计算收益率
+    group1_name = factor1Name + "_group"
+    group2_name = factor2Name + "_group"
+    groupRet = <select _$dateName , _$group1_name , _$group2_name , getGroupWeightRet(_$mvName , _$retName) as _$retName from tb group by _$dateName , _$group1_name , _$group2_name>.eval()
+    for (i in 0 .. (nGroups1-1)){
+        group1_idx = "Group" + string(i)
+        sort_date = sort(distinct(groupRet[dateName]))
+        factorRet = <table(sort_date as _$dateName)>.eval()
+        factorRet[group1_name] = group1_idx
+        factorRet[group2_name] = "H-L"
+        long_group2_idx = "Group" + string(nGroups2 - 1)
+        short_group2_idx = "Group0"
+        long_ret = <select _$retName from groupRet where _$group1_name == group1_idx and _$group2_name == long_group2_idx>.eval()
+        short_ret = <select _$retName from groupRet where _$group1_name == group1_idx and _$group2_name == short_group2_idx>.eval()
+        factorRet[retName] = (long_ret - short_ret)[retName]
+        groupRet.append!(factorRet)
+    }
+    groupRet = groupRet.sortBy!([dateName , group1_name , group2_name])
+    return groupRet
+}
+
+// 计算序贯排序双分组收益率均值
+def doubleSortMean(groupRet, factor1Name, factor2Name , dateName = "trade_date" , securityName = "stock_code" , retName = "ret_value" , maxLags = NULL){
+
+    // groupRet:各组收益率, 格式为trade_date, group1_name, group2_name, ret
+    // factor1Name: string.因子1名称
+    // factor2Name: string.因子2名称
+    group1_name = factor1Name + "_group"
+    group2_name = factor2Name + "_group"
+    nGroups1 = size(distinct(groupRet[group1_name]))
+    nGroups2 = size(distinct(groupRet[group2_name])) - 1
+    ret_mean_arr = matrix(DOUBLE , nGroups1, (nGroups2 + 1))
+    ret_t_arr = matrix(DOUBLE , nGroups1, (nGroups2 + 1))
+
+    for (i in 0 .. (nGroups1 - 1)){
+        for (j in 0 .. nGroups2){
+            cond1 = groupRet[group1_name] == "Group" + string(i)
+            if (j < nGroups2){
+                cond2 = groupRet[group2_name] == "Group" + string(j)
+            }
+            else{
+                cond2 = groupRet[group2_name] == "H-L"
+            }
+            ret_arr = groupRet[retName][cond1 and cond2]
+            test_dct = neweyWestTest(ret_arr , factor1Name, maxLags)
+            ret_mean_arr[i, j] = test_dct["ret_mean(%)"][0]
+            ret_t_arr[i, j] = test_dct["t-value"][0]
+        }
+    }
+    // 建立索引
+    idx_lst = each(i -> "Group" + string(i) , 0..(nGroups1 - 1))
+    idxmean = ["ret_mean(%)"]
+    idxt = ["t-value"]
+    // 逐元素拼接索引生成新索引列
+    k = 0
+    index_mean = array(STRING , size(idx_lst))
+    index_t = array(STRING , size(idx_lst))
+    for (i in 0 .. (size(idx_lst) - 1)){
+            index_mean[k] = idx_lst[i] + "_" + idxmean
+            index_t[k] = idx_lst[i] + "_" + idxt
+            k = k + 1
+        }
+    // 设置列名
+    col_lst = join(each(i -> "Group" + string(i) , 0..(nGroups2 - 1)) , ["H_L"])
+    col_lst = join(["index"] , col_lst)
+
+    mean_tb = table(index_mean , ret_mean_arr)
+    t_tb = table(index_t , ret_t_arr)
+    mean_tb.rename!(col_lst)
+    t_tb.rename!(col_lst)
+    res_tb = append!(mean_tb , t_tb).sortBy!("index")
+    
+    return res_tb
+
+}
+
+// 计算序贯排序双分组的回测指标
+def doubleSortBacktest(groupRet, factor1Name, factor2Name, rf=0, benchmark=NULL, period="DAILY" ,dateName = "trade_date" , retName = "ret_value"){
+
+    // groupRet: 各组收益率, 格式为trade_date, group1_name, group2_name, ret
+    // factor1Name: string.因子1名称
+    // factor2Name: string.因子2名称
+    // rf: float.无风险收益率, 默认为0
+    // benchmark: 基准收益率数据，格式为trade_date, ret
+    // period: string. 指定数据频率有DAILY, WEEKLY, MONTHLY三种, 默认为DAILY
+    groupRet_copy = groupRet
+    group1_name = factor1Name + "_group"
+    group2_name = factor2Name + "_group"
+    nGroups1 = size(distinct(groupRet[group1_name]))
+    nGroups2 = size(distinct(groupRet[group2_name])) - 1
+    if (!isVoid(benchmark)){
+        checkColumns(benchmark, [dateName, retName])
+        // 选出共同的trade_date
+        s1 = set(benchmark[dateName])
+        s2 = set(groupRet_copy[dateName])
+        common_date = intersection(s1 , s2)
+        groupRet_copy = <select * from groupRet_copy where _$dateName in common_date order by _$dateName>.eval()
+        benchmark_copy = <select * from benchmark where _$dateName in common_date order by _$dateName>.eval()
+        // 排序重设索引
+        groupRet_copy.sortBy!([dateName , group1_name, group2_name])
+        benchmark_copy.sortBy!(dateName)
+        benchmark_ret = benchmark_copy[retName]
+        ind_n = 9
+    }
+    else{
+        benchmark_ret = NULL
+        ind_n = 4
+    }
+    res_mat = matrix(DOUBLE , nGroups1 * ind_n , (nGroups2 + 1))
+    for (i in 0 .. (nGroups1 - 1)){
+        for (j in 0 .. nGroups2){
+            group1_idx = "Group" + string(i)
+            if (j == nGroups2){
+                group2_idx = "H-L"
+            }
+            else{
+                group2_idx = "Group" + string(j)
+            }
+            cond1 = groupRet_copy[group1_name] == group1_idx
+            cond2 = groupRet_copy[group2_name] == group2_idx
+            ret_arr = groupRet_copy[retName][cond1 and cond2]
+            temp_res_dct = getBacktestResult(ret_arr, rf, benchmark_ret, period)
+            res_mat[(ind_n * i) : (ind_n * (i + 1)) , j] = temp_res_dct.values()
+            keys_list = temp_res_dct.keys()
+        }
+    }
+    // 序贯排序回测结果整理
+    col_lst = join(each(i -> "Group" + string(i) , 0..(nGroups2 - 1)) , ["H_L"])
+    col_lst = join(["index"] , col_lst)
+    idx_lst = each(i -> "Group" + string(i) , 0..(nGroups1 - 1))
+    // 逐元素拼接索引生成新索引列index
+    k = 0
+    index = array(STRING , size(idx_lst) * size(keys_list))
+    for (i in 0 .. (size(idx_lst) - 1)){
+        for (j in 0 .. (size(keys_list) - 1)){
+            index[k] = idx_lst[i] + "_" + keys_list[j]
+            k = k + 1
+        }
+    }
+    res_tb = table(index , res_mat)
+    res_tb = res_tb.rename!(col_lst).sortBy!("index")
+    return res_tb
+}
+
+
+// Description: 
+//       该部分主要为因子分析模块, 包含
+//     * 单因子分析: singleFactorAnalysis
+//     * 双因子分析: doubleFactorAnalysis
+
+
+// 单因子分析
+def singleFactorAnalysis(factorTB , retTB , factorName , nGroups , rf , mktmvDF , dateName , securityName , retName , mvName , startDate , endDate , maxLags , benchmark  , period ){
+    
+    // 保存结果
+    result = dict(STRING , ANY)
+    // 分组收益率
+    groupRet = getGroupRet(factorTB, retTB , factorName, nGroups , mktmvDF , dateName , securityName , retName , mvName , startDate , endDate)
+    // 收益率的统计显著性
+    col_lst = join(each(i -> "Group" + string(i) , 0..(nGroups - 1)) , ["H-L"])
+    analysis = dict(STRING , ANY)
+    for (name in col_lst){
+        analysis[name] = neweyWestTest(groupRet[name],factorName,maxLags)
+    }
+    // IC 检验
+    icDct = analysisFactorIc(factorTB, retTB, factorName , dateName , securityName , retName, startDate , endDate)
+    // 单分组下的因子分析
+    backtestDct , yPlot , xPlot , plotTitle , plotTb , xPlotNew , plotTitleNew = analysisGroupRet(factorTB , retTB , factorName , nGroups, mktmvDF, rf, benchmark, period, dateName , securityName , retName, mvName , startDate, endDate)
+
+    result["groupRet"] = groupRet
+    result["retStat"] = analysis
+    result["icTest"] = icDct
+    result["backtest"] = backtestDct
+    result["netValue"] = yPlot
+    result["retTable"] = plotTb
+    result["timeIndex"] = xPlot
+    result["title1"] = plotTitle
+    result["title2"] = plotTitleNew
+    return result
+}
+
+// 双因子分析
+def doubleFactorAnalysis(factorTB1 , factorTB2 , retTB , factorName1 , factorName2 , nGroups1 ,nGroups2 , mktmvTb , dateName , securityName,retName , mvName , startDate , endDate , maxLags , rf , benchmark , period , regressionStep){
+    // 保存结果
+    result = dict(STRING , ANY)
+    // 序贯双重排序收益率
+    dbSortRet = getDoubleSortGroupRet(factorTB1,factorTB2, retTB, factorName1, factorName2, nGroups1 , nGroups2, mktmvTb  , dateName , securityName, retName , mvName, startDate , endDate)
+    // 序贯双重排序收益率均值
+    dbSortMean = doubleSortMean(dbSortRet, factorName1, factorName2 , dateName, securityName , retName, maxLags)
+    // 序贯排序双分组回测指标
+    dbSortBacktest = doubleSortBacktest(dbSortRet, factorName1, factorName2, rf, benchmark, period ,dateName , retName)
+    // fama-macbeth回归
+    joincol = [dateName , securityName]
+    twoFactor = ej(factorTB2 , factorTB1 ,joincol )
+    fama = famaMacbethReg(retTB , twoFactor, rf,[factorName1, factorName2], regressionStep , dateName , securityName, retName, startDate, endDate)
+
+    result["dbSortRet"] = dbSortRet
+    result["dbSortMean"] = dbSortMean
+    result["dbSortBacktest"] = dbSortBacktest
+    result["famaMacbethResult"] = fama
+    return result 
+}
+
+
+

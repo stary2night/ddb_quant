@@ -1,0 +1,50 @@
+// =============================================================================
+// DDB-Quant: 量价背离因子策略
+//
+// 因子逻辑：
+//   过去 N 天，计算个股日收益率与日成交额变化率的时序相关系数，取负值。
+//   负相关（量缩价升 / 量增价跌）→ alpha 高 → 看多
+//   正相关（量价齐升，追涨）→ alpha 低 → 看空
+//
+//   经验依据：A 股散户主导，量价正相关往往伴随追涨，后续均值回归。
+//   量价负相关（"聪明资金"悄悄建仓）则后续表现更好。
+//
+// 证券池: CSI800（000300 + 000905）
+// 时间: 2020-01-01 ~ 2024-10-31
+// 策略类型: 多空（bench=NULL，超额收益相对无风险利率/0）
+//
+// 运行前提：已执行 load_all.dos
+// =============================================================================
+
+def alpha_pv_divergence(data, period=20) {
+    // 计算日收益率和成交额变化率
+    tmp = select date, symbol,
+              close / prev(close) - 1.0         as ret,
+              amount / prev(amount) - 1.0        as amt_chg
+          from data
+          context by symbol
+
+    // 过滤 NaN（第一行 prev 为 NULL）
+    tmp = select * from tmp where not isNull(ret) and not isNull(amt_chg)
+
+    // 时序滚动相关系数（N 日窗口）
+    // 取负值：量价负相关 → alpha 高
+    result = select date, symbol,
+                 -mcorr(ret, amt_chg, int(period)) as alpha_value
+             from tmp
+             context by symbol
+
+    return select * from result where not isNull(alpha_value)
+}
+
+alpha_ops = [
+    dict(["name", "prob"],  ["winsorize", 0.05]),
+    dict(["name", "bound"], ["zscore", 3.0])
+]
+
+// 多空策略：bench=NULL，收益率与无风险利率（0）比较
+result = run_backtest(
+    alpha_pv_divergence, "000300+000905",
+    2020.01.01, 2024.10.31,
+    alpha_ops, 1, 5, NULL
+)

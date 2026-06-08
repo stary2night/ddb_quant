@@ -1,0 +1,75 @@
+# connections.yaml
+# 各数据源的连接参数，按 source name 索引
+# 敏感字段（密码等）建议从环境变量读取，此处为模板示例
+
+instances:
+
+  # ── AkShare API（免费，无需鉴权）────────────────────────────────────────────
+  akshare:
+    type: akshare
+    # 无连接参数
+    rate_limit_sleep: 0.35          # 每次 API 调用后等待秒数（避免频率限制）
+
+  # ── Wind SQL 数据库（示例，按实际环境填写）──────────────────────────────────
+  wind_sql:
+    type: sql
+    # DSN 格式：dialect+driver://user:password@host:port/database
+    dsn: "mysql+pymysql://wind_user:CHANGE_ME@localhost:3306/wind_db"
+    # 数据库表名映射（目标 dataset → 源端表名）
+    table_map:
+      daily_quote:  "AShareEODPrices"
+      index_quote:  "AIndexEODPrices"
+      stock_info:   "AShareDescription"
+      industry:     "AShareIndustriesClassCITICS"
+      mktcap:       "AShareEODDerivativeIndicator"
+      trade_cal:    "AShareCalendar"
+      universe:     "AIndexMembers"
+    # 连接池参数（可选）
+    pool_size: 5
+    pool_timeout: 30
+
+  # ── Choice 金融终端数据库（示例）─────────────────────────────────────────────
+  # choice_sql:
+  #   type: sql
+  #   dsn: "mssql+pyodbc://choice_user:CHANGE_ME@localhost/ChoiceDB?driver=ODBC+Driver+17+for+SQL+Server"
+  #   table_map:
+  #     daily_quote: "CS_Quote_Daily"
+
+  # ── DolphinDB 生产实例（用于跨实例数据迁移）─────────────────────────────────
+  ddb_prod:
+    type: ddb
+    host: "10.0.0.5"
+    port: 8848
+    user: "admin"
+    pwd:  "CHANGE_ME"               # 生产环境建议使用环境变量 DDB_PROD_PWD
+    # 源端数据库/表路径映射
+    db_map:
+      daily_quote:
+        db: "dfs://market"
+        table: "daily_quote"
+      index_quote:
+        db: "dfs://market"
+        table: "index_quote"
+      mktcap:
+        db: "dfs://base"
+        table: "mktcap"
+      stock_info:
+        db: "dfs://base_info"
+        table: "stock_info"
+      industry:
+        db: "dfs://base"
+        table: "industry"
+      universe:
+        db: "dfs://universe"
+        table: "universe_data"
+      trade_cal:
+        db: "dfs://base"
+        table: "trade_cal"
+
+  # ── 本地 DolphinDB 目标实例（ETL 写入目标，由 PipelineRunner 管理）──────────
+  ddb_local:
+    type: ddb
+    host: "localhost"
+    port: 8848
+    user: "admin"
+    pwd:  "123456"

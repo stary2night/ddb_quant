@@ -1,0 +1,301 @@
+// =============================================================================
+// DDB-Quant: 回测引擎（主入口）
+// 对应 auto_all: PortfolioSimBase::run_sim()
+// 依赖: 所有 02_core 模块
+//
+// 核心设计对应关系：
+//   auto_all FOR_DI 循环          → DolphinDB CONTEXT BY（全量批处理）
+//   invoke_daily 7 步流水线        → run_backtest 6 步流水线
+//   alpha_is_money=false + scale   → op_scale（权重绝对值之和=1）
+//   delay=1（开盘前基准）           → lag(alpha_value, 1) CONTEXT BY symbol
+//   interval 调仓频率              → get_rebalance_dates + ffill_panel
+// =============================================================================
+
+// ── 保存回测结果到 DFS ────────────────────────────────────────────────────────
+def save_backtest_result(run_id, daily_ret, weights_panel) {
+    // 写入每日收益
+    ret_tbl = loadTable("dfs://results", "bt_returns")
+    to_save_ret = select
+                      symbol([run_id])[0] as run_id,
+                      date,
+                      portfolio_return,
+                      benchmark_return,
+                      excess_return
+                  from daily_ret
+    ret_tbl.append!(to_save_ret)
+
+    // 写入持仓权重
+    wt_tbl = loadTable("dfs://results", "bt_weights")
+    to_save_wt = select
+                     symbol([run_id])[0] as run_id,
+                     date,
+                     symbol,
+                     weight
+                 from weights_panel
+    wt_tbl.append!(to_save_wt)
+
+    print("  结果已保存，run_id=" + run_id)
+}
+
+// ── 高性能回测核心实现 ────────────────────────────────────────────────────────
+// 合并行情查询（load_alpha_data + get_tradable_mask 一次查询）
+// 合并绩效统计（calc_perf_fast 替代三次独立查询）
+def run_backtest_fast(alpha_func, univ_name, start_date, end_date, alpha_ops=[], delay=1, interval=1, bench_symbol="mock300.IDX", alpha_is_money=0, run_id=NULL, save_result=0, lookback_days=60, cost_params=NULL) {
+    if (isNull(run_id)) {
+        actual_run_id = gen_run_id()
+    } else {
+        actual_run_id = string(run_id)
+    }
+    t_total = now()
+
+    print_sep("DDB-Quant 回测开始")
+    print("run_id       : " + actual_run_id)
+    print("universe     : " + string(univ_name))
+    print("期间         : " + string(start_date) + " → " + string(end_date))
+    print("delay        : " + string(delay))
+    print("interval     : " + string(interval))
+    print("AlphaOps     : " + string(size(alpha_ops)) + " 个")
+    print("bench        : " + iif(isNull(bench_symbol), "NULL（多空策略，benchmark=0）", string(bench_symbol)))
+    print_sep()
+
+    // ── Step 1: 获取证券池 Panel ──────────────────────────
+    print("[1/5] 获取证券池...")
+    t1 = now()
+    univ_panel = get_universe_panel(univ_name, start_date, end_date)
+    all_syms   = exec distinct symbol from univ_panel
+    print(elapsed_msg(t1, "证券池") + " | 股票数=" + string(size(all_syms)))
+
+    // ── Step 2: 加载行情数据 + 派生可交易掩码（一次查询）──
+    print("[2/5] 加载行情数据 + 可交易掩码（合并查询）...")
+    t2 = now()
+    data       = load_alpha_data(start_date, end_date, all_syms, lookback_days)
+    tradable   = get_tradable_mask_from_data(data, start_date, end_date)
+    n_tradable = exec sum(is_tradable) from tradable
+    print(elapsed_msg(t2, "数据加载+掩码") + " | 行数=" + string(size(data)) +
+          " | 可交易行=" + string(n_tradable[0]))
+
+    // ── Step 3: 因子计算 + AlphaOp 链 + 归一化 ────────────
+    print("[3/5] 执行因子管道...")
+    t3 = now()
+    alpha_processed = run_alpha_pipeline(
+        alpha_func, alpha_ops, data, univ_panel, tradable, delay, alpha_is_money
+    )
+    print(elapsed_msg(t3, "因子管道") + " | 输出行=" + string(size(alpha_processed)))
+
+    // ── Step 4: 应用调仓频率（interval > 1 时前向填充）────
+    print("[4/5] 处理调仓频率（interval=" + string(interval) + "）...")
+    t4 = now()
+    if (interval > 1) {
+        rebal_dates     = get_rebalance_dates(start_date, end_date, interval)
+        all_trade_dates = get_trade_dates(start_date, end_date)
+        alpha_rebal     = select * from alpha_processed where date in rebal_dates
+        weights_panel   = ffill_panel(alpha_rebal, all_trade_dates)
+        weights_panel.rename!("alpha_value", "weight")
+    } else {
+        weights_panel = select date, symbol, alpha_value as weight from alpha_processed
+    }
+    print(elapsed_msg(t4, "调仓频率") +
+          " | 调仓日=" + string(size(exec distinct date from weights_panel)) +
+          " | 持仓行=" + string(size(weights_panel)))
+
+    // ── Step 5: 计算绩效统计（合并行情查询）──────────────
+    n_steps = iif(typestr(cost_params) != "VOID", "6", "5")
+    print("[5/" + n_steps + "] 计算绩效统计...")
+    t5 = now()
+    perf = calc_perf_fast(weights_panel, bench_symbol, start_date, end_date)
+
+    daily_ret    = perf["daily_returns"]
+    stats        = perf["stats"]
+    ic_stats     = perf["ic_stats"]
+    quantile_ret = perf["quantile"]
+    turnover     = calc_turnover(weights_panel)
+
+    print(elapsed_msg(t5, "绩效统计"))
+
+    // ── Step 6 (可选): 交易成本 & 扣费后绩效 ─────────────────
+    cost_result   = NULL
+    net_stats     = NULL
+    net_daily_ret = NULL
+    if (typestr(cost_params) != "VOID") {
+        t6 = now()
+        print("[6/6] 计算交易成本...")
+
+        // 支持两种传参方式：
+        //   cost_params = true                  → 使用 A 股默认参数
+        //   cost_params = dict([...], [...])    → 自定义参数（缺失键用默认值）
+        if (typestr(cost_params) == "BOOL") {
+            commission = 0.0003
+            stamp_duty = 0.001
+            slippage   = 0.0
+        } else {
+            commission = iif("commission" in cost_params.keys(), double(cost_params["commission"]), 0.0003)
+            stamp_duty = iif("stamp_duty" in cost_params.keys(), double(cost_params["stamp_duty"]), 0.001)
+            slippage   = iif("slippage"   in cost_params.keys(), double(cost_params["slippage"]),   0.0)
+        }
+
+        cost_result   = calc_transaction_cost(weights_panel, commission, stamp_duty, slippage)
+        net_daily_ret = calc_net_return(daily_ret, cost_result)
+        net_stats     = calc_stats(net_daily_ret)
+
+        print(elapsed_msg(t6, "交易成本"))
+        print_cost_stats(cost_result, net_stats, stats)
+    }
+
+    total_ms = (now() - t_total)
+    print_sep("回测完成（总耗时 " + string(round(double(total_ms)/1000.0, 1)) + "s）")
+    print_stats(stats, ic_stats)
+
+    if (save_result) {
+        save_backtest_result(actual_run_id, daily_ret, weights_panel)
+    }
+
+    return dict(
+        ["run_id", "stats", "ic_stats", "daily_returns",
+         "weights", "turnover", "quantile",
+         "costs", "net_stats", "net_daily_returns"],
+        [actual_run_id, stats, ic_stats, daily_ret,
+         weights_panel, turnover, quantile_ret,
+         cost_result, net_stats, net_daily_ret]
+    )
+}
+
+// ── 主回测函数（转发到 run_backtest_fast）────────────────────────────────────
+// 对应 auto_all: PortfolioSimBase::run_sim()
+// 参数说明（对应 auto_all 配置项）：
+//   alpha_func     ← <alpha module="alpha_formula" expr="...">
+//   univ_name      ← <universe id="...">
+//   alpha_ops      ← <operations><operation module="..."/></operations>
+//   delay          ← delay 属性（默认1）
+//   interval       ← interval 属性（默认1）
+//   alpha_is_money ← alpha_is_money 属性（默认false）
+def run_backtest(alpha_func, univ_name, start_date, end_date, alpha_ops=[], delay=1, interval=1, bench_symbol="mock300.IDX", alpha_is_money=0, run_id=NULL, save_result=0, lookback_days=60, cost_params=NULL) {
+    return run_backtest_fast(
+        alpha_func, univ_name, start_date, end_date,
+        alpha_ops, delay, interval, bench_symbol,
+        alpha_is_money, run_id, save_result, lookback_days, cost_params
+    )
+}
+
+// ── 多因子回测（AlphaMeta 快捷入口）─────────────────────────────────────────
+def run_backtest_multi(alpha_funcs, univ_name, start_date, end_date, per_alpha_ops=NULL, combine_method="equal", combine_weights=NULL, post_ops=[], delay=1, interval=1, bench_symbol="mock300.IDX") {
+    print_sep("DDB-Quant 多因子回测")
+    print("因子数量: " + string(size(alpha_funcs)) + " | 合成方法: " + combine_method)
+
+    composite     = build_composite_alpha(
+        alpha_funcs, univ_name, start_date, end_date,
+        per_alpha_ops, combine_method, combine_weights, post_ops, delay
+    )
+    weights_panel = select date, symbol, alpha_value as weight from composite
+    perf          = calc_perf_fast(weights_panel, bench_symbol, start_date, end_date)
+    turnover      = calc_turnover(weights_panel)
+
+    print_stats(perf["stats"], perf["ic_stats"])
+    return dict(
+        ["stats", "ic_stats", "daily_returns", "weights", "turnover", "quantile"],
+        [perf["stats"], perf["ic_stats"], perf["daily_returns"],
+         weights_panel, turnover, perf["quantile"]]
+    )
+}
+
+// ── 多参数笛卡尔积展开（内部辅助）───────────────────────────────────────────
+// 输入: param_grid dict（每个 key 对应一个候选值列表）
+// 输出: list of dict，每个 dict 是一组参数组合
+def expand_param_grid(param_grid) {
+    keys = param_grid.keys()
+    n_keys = size(keys)
+
+    // 从单个 key 的组合列表开始，逐个 key 做笛卡尔积展开
+    combos = [dict(STRING, ANY)]  // 初始：一个空 dict
+    for (k in keys) {
+        vals      = param_grid[k]
+        new_combos = []
+        for (c in combos) {
+            for (v in vals) {
+                nc    = dict(STRING, ANY)
+                // 复制已有参数
+                for (ek in c.keys()) { nc[ek] = c[ek] }
+                nc[k] = v
+                new_combos.append!(nc)
+            }
+        }
+        combos = new_combos
+    }
+    return combos
+}
+
+// ── 参数扫描：批量回测（用于参数优化）──────────────────────────────────────
+// param_grid: dict，key=参数名，value=候选值列表
+//   单参数示例: dict(["period"], [[5, 10, 20]])
+//   多参数示例: dict(["period","threshold"], [[5,10,20], [0.01,0.02]])
+//   多参数时自动做笛卡尔积，共 Π|vals_i| 组
+// alpha_func_factory: 接受参数 dict，返回因子函数的高阶函数
+def run_param_scan(alpha_func_factory, param_grid, univ_name, start_date, end_date, alpha_ops=[], bench_symbol="mock300.IDX", lookback_days=60) {
+    // 展开参数组合
+    combos   = expand_param_grid(param_grid)
+    n_params = size(combos)
+    keys     = param_grid.keys()
+
+    print_sep("参数扫描: " + string(n_params) + " 组（" + concat(string(keys), " × ") + "）")
+    t_total = now()
+
+    // ── 共享数据：只加载一次，所有参数复用 ──────────────
+    print("[共享] 加载证券池、行情、可交易掩码、绩效行情...")
+    t0 = now()
+    univ_panel = get_universe_panel(univ_name, start_date, end_date)
+    all_syms   = exec distinct symbol from univ_panel
+    data       = load_alpha_data(start_date, end_date, all_syms, lookback_days)
+    tradable   = get_tradable_mask_from_data(data, start_date, end_date)
+    perf_data  = load_perf_data(all_syms, bench_symbol, start_date, end_date)
+    print(elapsed_msg(t0, "共享数据准备") + " | 股票数=" + string(size(all_syms)))
+
+    // ── 逐参数组合扫描 ────────────────────────────────────
+    results = []
+    for (params in combos) {
+        // 构造可读的参数标签
+        parts = []
+        for (k in keys) { parts.append!(k + "=" + string(params[k])) }
+        rid = concat(parts, ",")
+
+        func = alpha_func_factory(params)
+
+        print("\n── 参数: " + rid + " ──")
+        t1 = now()
+
+        alpha_processed = run_alpha_pipeline(func, alpha_ops, data, univ_panel, tradable, 1, 0)
+        weights_panel   = select date, symbol, alpha_value as weight from alpha_processed
+        perf = calc_perf_fast(weights_panel, bench_symbol, start_date, end_date, 5, perf_data)
+
+        print(elapsed_msg(t1, rid))
+
+        row = dict(STRING, ANY)
+        // 记录各参数值
+        for (k in keys) { row[k] = params[k] }
+        row["sharpe"]  = perf["stats"]["夏普比率"]
+        row["ir"]      = perf["stats"]["信息比率"]
+        row["ann_exc"] = perf["stats"]["年化超额收益"]
+        row["max_dd"]  = perf["stats"]["最大回撤"]
+        results.append!(row)
+    }
+
+    // ── 汇总结果表（动态列：参数列 + 指标列）─────────────
+    stat_keys = ["sharpe", "ir", "ann_exc", "max_dd"]
+    all_cols  = join(keys, stat_keys)
+    // 先用第一列初始化表，再逐列追加
+    col0 = array(DOUBLE, n_params)
+    for (i in 0..(n_params-1)) { col0[i] = double(results[i][all_cols[0]]) }
+    scan_tbl = table(col0 as tmp_col)
+    scan_tbl.rename!("tmp_col", all_cols[0])
+    for (ci in 1..(size(all_cols)-1)) {
+        col_name = all_cols[ci]
+        vals = array(DOUBLE, n_params)
+        for (i in 0..(n_params-1)) { vals[i] = double(results[i][col_name]) }
+        scan_tbl[col_name] = vals
+    }
+
+    total_ms = (now() - t_total)
+    print_sep("参数扫描完成（总耗时 " + string(round(double(total_ms)/1000.0, 1)) + "s，共 " + string(n_params) + " 组）")
+    print(scan_tbl)
+    return scan_tbl
+}
+
+print("✓ backtest_engine.dos 加载完成")

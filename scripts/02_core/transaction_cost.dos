@@ -1,0 +1,123 @@
+// =============================================================================
+// DDB-Quant: 交易成本模块
+// 对应 auto_all: 交易成本分析（commission / stamp_duty / slippage）
+// 依赖: stat_engine.dos（calc_stats）
+//
+// A 股典型成本参数（单边）：
+//   佣金:   0.0003（万3，买卖均收）
+//   印花税: 0.001 （千1，仅卖出时收）
+//   合计:   买入 0.0003 | 卖出 0.0013
+//
+// 函数清单：
+//   calc_turnover_detail   - 方向性换手明细（买/卖分向）
+//   calc_transaction_cost  - 每日总交易成本
+//   calc_net_return        - 扣费后收益序列
+//   print_cost_stats       - 格式化打印成本 & 扣费前后绩效对比
+// =============================================================================
+
+// ── 方向性换手明细（买入/卖出分向）──────────────────────────────────────────────
+// 返回 Table(date, symbol, weight, prev_weight, buy_amount, sell_amount)
+//
+// 设计说明：
+//   · 新进股票：prev_weight=0 → buy_amount=weight（全部买入）
+//   · 调仓加减：buy_amount/sell_amount = 正/负方向权重变化量
+//   · 退出股票：当期 weights_panel 已无该股行，prev→当期权重归零
+//     通过下文 calc_transaction_cost 的对称性近似补偿（多空均等）
+def calc_turnover_detail(weights_panel) {
+    // 取前一期权重（新进股票首日 prev=NULL，后续填零）
+    prev_w = select date, symbol, move(weight, 1) as prev_weight
+             from weights_panel
+             context by symbol
+
+    joined = lj(weights_panel, prev_w, `date`symbol)
+
+    // NULL → 0（首次进入组合的股票）
+    update joined set prev_weight = iif(isNull(prev_weight), 0.0, prev_weight)
+
+    return select date, symbol,
+               weight,
+               prev_weight,
+               iif(weight > prev_weight, weight - prev_weight, 0.0) as buy_amount,
+               iif(prev_weight > weight, prev_weight - weight, 0.0) as sell_amount
+           from joined
+}
+
+// ── 每日交易成本 ──────────────────────────────────────────────────────────────
+// commission: 单边佣金率（买卖均收），A股典型值 0.0003
+// stamp_duty: 印花税率（仅卖出收），A股典型值 0.001
+// slippage:   滑点估算（买卖均收），默认 0.0
+//
+// 返回 Table(date, daily_cost, buy_cost, sell_cost, turnover_rate)
+//   daily_cost   = 当日总成本占组合市值比例
+//   turnover_rate = (总买入量 + 总卖出量) / 2，即双边换手率
+def calc_transaction_cost(weights_panel, commission=0.0003, stamp_duty=0.001, slippage=0.0) {
+    detail = calc_turnover_detail(weights_panel)
+
+    // 分方向计算成本
+    tmp = select date, symbol,
+              buy_amount  * (commission + slippage)              as buy_cost,
+              sell_amount * (commission + stamp_duty + slippage) as sell_cost,
+              (buy_amount + sell_amount) / 2.0                   as turnover_contrib
+          from detail
+
+    return select date,
+               sum(buy_cost + sell_cost) as daily_cost,
+               sum(buy_cost)             as buy_cost,
+               sum(sell_cost)            as sell_cost,
+               sum(turnover_contrib)     as turnover_rate
+           from tmp
+           group by date
+}
+
+// ── 扣费后收益序列 ────────────────────────────────────────────────────────────
+// daily_returns: calc_perf_fast 返回的 daily_returns Table
+//               (date, portfolio_return, benchmark_return, excess_return, n_holdings)
+// costs:         calc_transaction_cost 返回值
+//
+// 返回与 daily_returns 结构相同的新表，portfolio_return / excess_return 已扣除成本
+// 同时额外携带 daily_cost、turnover_rate 列，便于分析
+def calc_net_return(daily_returns, costs) {
+    net = lj(daily_returns, costs, `date)
+
+    // 首日或无换手日成本为 NULL → 置零
+    update net set daily_cost    = iif(isNull(daily_cost),    0.0, daily_cost)
+    update net set turnover_rate = iif(isNull(turnover_rate), 0.0, turnover_rate)
+
+    // 扣减成本后重算超额
+    update net set portfolio_return = portfolio_return - daily_cost
+    update net set excess_return    = portfolio_return - benchmark_return
+
+    return net
+}
+
+// ── 格式化打印成本分析 ────────────────────────────────────────────────────────
+// costs:       calc_transaction_cost 返回值
+// net_stats:   calc_stats(net_daily_returns) 结果
+// gross_stats: calc_stats(raw_daily_returns) 结果（扣费前）
+def print_cost_stats(costs, net_stats, gross_stats) {
+    avg_cost = exec avg(daily_cost)    from costs
+    avg_tvr  = exec avg(turnover_rate) from costs
+
+    print_sep("交易成本 & 扣费后绩效")
+    print("日均换手率:        " + format(avg_tvr[0] * 100,        "0.00") + "%")
+    print("年化换手率:        " + format(avg_tvr[0] * 252 * 100,  "0.0")  + "%")
+    print("年化交易成本:      " + format(avg_cost[0] * 252 * 100, "0.00") + "%")
+    print("─────────────────────────────────────────")
+    print("年化收益  扣费前/后: " +
+          format(gross_stats["年化收益率"]   * 100, "0.00") + "% / " +
+          format(net_stats["年化收益率"]     * 100, "0.00") + "%")
+    print("年化超额  扣费前/后: " +
+          format(gross_stats["年化超额收益"] * 100, "0.00") + "% / " +
+          format(net_stats["年化超额收益"]   * 100, "0.00") + "%")
+    print("夏普比率  扣费前/后: " +
+          format(gross_stats["夏普比率"], "0.000") + " / " +
+          format(net_stats["夏普比率"],   "0.000"))
+    print("信息比率  扣费前/后: " +
+          format(gross_stats["信息比率"], "0.000") + " / " +
+          format(net_stats["信息比率"],   "0.000"))
+    print("最大回撤  扣费前/后: " +
+          format(gross_stats["最大回撤"] * 100, "0.00") + "% / " +
+          format(net_stats["最大回撤"]   * 100, "0.00") + "%")
+}
+
+print("✓ transaction_cost.dos 加载完成")

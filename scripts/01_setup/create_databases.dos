@@ -1,0 +1,215 @@
+// =============================================================================
+// DDB-Quant: 建库建表脚本
+// 执行顺序: 第1个执行（数据导入前必须先建表）
+// =============================================================================
+
+// ── 辅助：安全删除并重建数据库 ──────────────────────────────
+def drop_and_create(db_path) {
+    if (existsDatabase(db_path)) {
+        dropDatabase(db_path)
+        print("已删除旧数据库: " + db_path)
+    }
+}
+
+// =============================================================================
+// 1. 行情数据库 dfs://market
+//    分区方案：月度值分区 + 股票代码哈希分区
+//    TSDB 引擎：sortColumns=`symbol`date 优化时序查询
+//
+//    重构原因：按天分区 5年≈1250分区，元数据开销大；
+//    改为月度分区后 5年=60分区（官方 appendix_2.3 推荐方案）。
+//    查询时 where date between A:B 依然正常，引擎自动裁剪月分区。
+// =============================================================================
+def create_market_db() {
+    db_path = "dfs://market"
+    drop_and_create(db_path)
+
+    // 复合分区：
+    //   一级：按月份值分区（VALUE on MONTH）—— 5年=60分区 vs 原来1250分区
+    //   二级：按股票代码 HASH 分区（均匀分布，适应股票数量持续增长）
+    db1 = database("", VALUE, 2015.01M..2030.12M)
+    db2 = database("", HASH,  [SYMBOL, 10])
+    db  = database(db_path, COMPO, [db1, db2], engine="TSDB")
+
+    // ── 日频行情表 ──────────────────────────────────────────
+    schema_daily = table(
+        1:0,
+        `date`symbol`open`high`low`close`volume`amount`vwap`adjfactor,
+        [DATE, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, LONG, DOUBLE, DOUBLE, DOUBLE]
+    )
+    db.createPartitionedTable(
+        schema_daily, `daily_quote, `date`symbol,
+        sortColumns=`symbol`date,
+        keepDuplicates=LAST
+    )
+    print("  创建表: dfs://market/daily_quote")
+
+    // ── 指数行情表（用于基准收益）──────────────────────────
+    schema_idx = table(
+        1:0,
+        `date`symbol`open`close`volume`amount,
+        [DATE, SYMBOL, DOUBLE, DOUBLE, LONG, DOUBLE]
+    )
+    db.createPartitionedTable(
+        schema_idx, `index_quote, `date`symbol,
+        sortColumns=`symbol`date,
+        keepDuplicates=LAST
+    )
+    print("  创建表: dfs://market/index_quote")
+
+    print("✓ dfs://market 创建完成")
+}
+
+// =============================================================================
+// 2. 基础数据库 dfs://base
+//    存储行业分类、市值、风险因子、交易日历等参考数据
+//    重构：按天分区改为按月分区，减少元数据开销
+// =============================================================================
+def create_base_db() {
+    db_path = "dfs://base"
+    drop_and_create(db_path)
+
+    // 按月份值分区（行业/市值/风险因子更新频率低，月度分区足够）
+    db = database(db_path, VALUE, 2015.01M..2030.12M, engine="TSDB")
+
+    // ── 交易日历表 ──────────────────────────────────────────
+    schema_cal = table(
+        1:0,
+        `date`is_trade_day,
+        [DATE, BOOL]
+    )
+    // trade_cal 每日只有一行，不存在重复，无需 keepDuplicates
+    db.createPartitionedTable(schema_cal, `trade_cal, `date,
+        sortColumns=`date)
+    print("  创建表: dfs://base/trade_cal")
+
+    // ── 行业分类表（日频快照）──────────────────────────────
+    schema_ind = table(
+        1:0,
+        `date`symbol`sw1`sw2`wind1`zx1,
+        [DATE, SYMBOL, SYMBOL, SYMBOL, SYMBOL, SYMBOL]
+    )
+    db.createPartitionedTable(schema_ind, `industry, `date,
+        sortColumns=`symbol`date, keepDuplicates=LAST)
+    print("  创建表: dfs://base/industry")
+
+    // ── 市值表 ─────────────────────────────────────────────
+    schema_mv = table(
+        1:0,
+        `date`symbol`total_mv`float_mv`shares_total,
+        [DATE, SYMBOL, DOUBLE, DOUBLE, LONG]
+    )
+    db.createPartitionedTable(schema_mv, `mktcap, `date,
+        sortColumns=`symbol`date, keepDuplicates=LAST)
+    print("  创建表: dfs://base/mktcap")
+
+    // ── 风险因子表（Long 格式，便于扩展）──────────────────
+    schema_risk = table(
+        1:0,
+        `date`symbol`factor_name`factor_value,
+        [DATE, SYMBOL, SYMBOL, DOUBLE]
+    )
+    db.createPartitionedTable(schema_risk, `risk_factors, `date,
+        sortColumns=`symbol`factor_name`date, keepDuplicates=LAST)
+    print("  创建表: dfs://base/risk_factors")
+
+    print("✓ dfs://base 创建完成")
+}
+
+// =============================================================================
+// 3. 股票基础信息数据库 dfs://base_info
+//    非时序数据（一只股票一行），按 symbol 哈希分区
+// =============================================================================
+def create_base_info_db() {
+    db_path = "dfs://base_info"
+    drop_and_create(db_path)
+
+    // HASH 分区：按 symbol 均匀分布到 10 个分区
+    db = database(db_path, HASH, [SYMBOL, 10])
+
+    schema_info = table(
+        1:0,
+        `symbol`name`exchange`list_date`delist_date`sw1`mktcap_class,
+        [SYMBOL, STRING, STRING, DATE, DATE, STRING, STRING]
+    )
+    // 普通 OLAP 引擎，无需 keepDuplicates（TSDB 专属参数）
+    db.createPartitionedTable(schema_info, `stock_info, `symbol)
+    print("  创建表: dfs://base_info/stock_info")
+
+    print("✓ dfs://base_info 创建完成")
+}
+
+// =============================================================================
+// 4. 证券池数据库 dfs://universe
+//    存储各指数成分（日频快照，按季度更新）
+// =============================================================================
+def create_universe_db() {
+    db_path = "dfs://universe"
+    drop_and_create(db_path)
+
+    db = database(db_path, VALUE, 2015.01M..2030.12M, engine="TSDB")
+
+    // 所有证券池合用一张表，通过 univ_name 字段区分
+    schema_univ = table(
+        1:0,
+        `date`symbol`weight`univ_name,
+        [DATE, SYMBOL, DOUBLE, SYMBOL]
+    )
+    db.createPartitionedTable(schema_univ, `universe_data, `date,
+        sortColumns=`univ_name`symbol`date, keepDuplicates=LAST)
+    print("  创建表: dfs://universe/universe_data")
+
+    print("✓ dfs://universe 创建完成")
+}
+
+// =============================================================================
+// 5. 回测结果数据库 dfs://results
+//    存储回测的每日收益、持仓权重、汇总统计
+// =============================================================================
+def create_results_db() {
+    db_path = "dfs://results"
+    drop_and_create(db_path)
+
+    db = database(db_path, VALUE, 2015.01M..2030.12M, engine="TSDB")
+
+    // ── 每日收益表 ──────────────────────────────────────────
+    schema_ret = table(
+        1:0,
+        `run_id`date`portfolio_return`benchmark_return`excess_return,
+        [SYMBOL, DATE, DOUBLE, DOUBLE, DOUBLE]
+    )
+    db.createPartitionedTable(schema_ret, `bt_returns, `date,
+        sortColumns=`run_id`date, keepDuplicates=LAST)
+    print("  创建表: dfs://results/bt_returns")
+
+    // ── 每日持仓权重表 ──────────────────────────────────────
+    schema_wt = table(
+        1:0,
+        `run_id`date`symbol`weight,
+        [SYMBOL, DATE, SYMBOL, DOUBLE]
+    )
+    db.createPartitionedTable(schema_wt, `bt_weights, `date,
+        sortColumns=`run_id`symbol`date, keepDuplicates=LAST)
+    print("  创建表: dfs://results/bt_weights")
+
+    print("✓ dfs://results 创建完成")
+}
+
+// =============================================================================
+// 主入口：一键创建所有数据库
+// =============================================================================
+def setup_all_databases() {
+    print("============================================================")
+    print("DDB-Quant: 初始化数据库")
+    print("============================================================")
+    create_market_db()
+    create_base_db()
+    create_base_info_db()
+    create_universe_db()
+    create_results_db()
+    print("============================================================")
+    print("所有数据库创建完成！请运行 generate_mock_data.dos 导入测试数据")
+    print("============================================================")
+}
+
+setup_all_databases()

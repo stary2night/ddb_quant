@@ -1,0 +1,200 @@
+// =============================================================================
+// DDB-Quant: 因子库
+// 包含常用量价因子，供用户直接使用或参考
+// 依赖: 无（纯因子函数，接受 data 返回 alpha_panel）
+//
+// 所有因子函数签名：f(data) -> Table(date DATE, symbol SYMBOL, alpha_value DOUBLE)
+// data 由 load_alpha_data() 提供，包含: date, symbol, open, high, low, close, volume, amount, vwap
+// =============================================================================
+
+// =============================================================================
+// 动量类因子
+// =============================================================================
+
+// ── 时序动量：N日收益率 ───────────────────────────────────────────────────────
+// 对应 auto_all: alpha_formula expr="return(N)"
+def alpha_momentum(data, period=20) {
+    return select date, symbol,
+               close / move(close, int(period)) - 1.0 as alpha_value
+           from data
+           context by symbol
+}
+
+// ── 动量减反转：中期动量 - 短期反转 ──────────────────────────────────────────
+// 捕捉"中期趋势 + 短期均值回归"的复合效应
+def alpha_mom_minus_rev(data, long_period=20, short_period=5) {
+    tmp = select date, symbol,
+              close / move(close, int(long_period))  - 1.0 as mom,
+              close / move(close, int(short_period)) - 1.0 as rev
+          from data
+          context by symbol
+    return select date, symbol,
+               mom - rev as alpha_value
+           from tmp
+}
+
+// ── 趋势强度：收盘价与N日均线偏离度 ─────────────────────────────────────────
+def alpha_ma_deviation(data, period=20) {
+    return select date, symbol,
+               close / mavg(close, int(period)) - 1.0 as alpha_value
+           from data
+           context by symbol
+}
+
+// =============================================================================
+// 反转类因子
+// =============================================================================
+
+// ── 短期反转：N日收益率取反 ──────────────────────────────────────────────────
+// 均值回归效应：近期跌得多的股票往往下期表现更好
+def alpha_reversal(data, period=5) {
+    return select date, symbol,
+               -(close / move(close, int(period)) - 1.0) as alpha_value
+           from data
+           context by symbol
+}
+
+// ── 日内反转：收盘/开盘 ───────────────────────────────────────────────────────
+// 今天开盘跳涨的股票，次日往往回调（隔夜过度反应）
+def alpha_open_reversal(data) {
+    return select date, symbol,
+               -(close / open - 1.0) as alpha_value
+           from data
+           context by symbol
+}
+
+// =============================================================================
+// 量价关系因子
+// =============================================================================
+
+// ── 量价相关：截面 rank(收益率) - rank(成交量变化率) ────────────────────────
+// 股价上涨但成交量下降 → 看多（量缩价升为强势信号）
+def alpha_price_volume_corr(data, price_period=20, vol_period=5) {
+    pv = select date, symbol,
+             close / move(close, int(price_period)) - 1.0 as price_ret,
+             volume / move(volume, int(vol_period))   - 1.0 as vol_chg
+         from data
+         context by symbol
+
+    return select date, symbol,
+               rank(price_ret) - rank(vol_chg) as alpha_value
+           from pv
+           context by date
+}
+
+// ── VWAP 偏离度 ───────────────────────────────────────────────────────────────
+// 收盘价相对于 VWAP 的位置，捕捉尾盘资金流向
+def alpha_vwap_deviation(data) {
+    return select date, symbol,
+               -(close / vwap - 1.0) as alpha_value  // 取反：尾盘抛压→下期跌
+           from data
+           context by symbol
+}
+
+// ── 成交额加速度：近期成交额增速 ─────────────────────────────────────────────
+// 成交额快速放大的股票往往处于关注度高峰，短期有动量效应
+def alpha_amount_accel(data, short=5, long=20) {
+    a = select date, symbol,
+            mavg(amount, int(short)) / mavg(amount, int(long)) - 1.0 as alpha_value
+        from data
+        context by symbol
+    return select * from a where not isNull(alpha_value)
+}
+
+// =============================================================================
+// 波动率类因子
+// =============================================================================
+
+// ── 波动率因子（低波动溢价）──────────────────────────────────────────────────
+// 低波动率股票历史上往往有超额收益（低波动异象）
+// 取负：波动率低 → alpha 高
+def alpha_low_volatility(data, period=20) {
+    vol = select date, symbol,
+              mstd(close / prev(close) - 1.0, int(period)) as alpha_value
+          from data
+          context by symbol
+    // 取负数：波动率越低，alpha 越高
+    return select date, symbol, -alpha_value as alpha_value from vol
+           where not isNull(alpha_value)
+}
+
+// ── 振幅因子：日内高低价振幅 ─────────────────────────────────────────────────
+def alpha_amplitude(data, period=10) {
+    amp = select date, symbol,
+              mavg((high - low) / low, int(period)) as alpha_value
+          from data
+          context by symbol
+    return select date, symbol, -alpha_value as alpha_value from amp
+           where not isNull(alpha_value)
+}
+
+// =============================================================================
+// 技术指标类因子
+// =============================================================================
+
+// ── RSI 因子（相对强弱指数）──────────────────────────────────────────────────
+// RSI < 30 → 超卖 → 做多；RSI > 70 → 超买 → 做空
+defg _rsi(close_vec, period) {
+    n    = size(close_vec)
+    if (n < period + 1) return double(NULL)
+    rets = close_vec[1:n] / close_vec[0:(n-1)] - 1.0
+    up   = iif(rets > 0, rets, 0.0)
+    down = iif(rets < 0, -rets, 0.0)
+    avg_up   = mavg(up,   period)
+    avg_down = mavg(down, period)
+    rs   = avg_up / iif(avg_down < 1e-10, 1e-10, avg_down)
+    rsi  = 100.0 - 100.0 / (1.0 + rs)
+    return last(rsi)
+}
+
+def alpha_rsi_reversal(data, period=14) {
+    rsi_raw = select date, symbol,
+                  tmove(close, period+1, _rsi{, period}) as rsi_val
+              from data
+              context by symbol
+    // RSI 超卖(低) → 做多，故取 (50 - RSI) 使低RSI对应高alpha
+    return select date, symbol,
+               50.0 - rsi_val as alpha_value
+           from rsi_raw
+           where not isNull(rsi_val)
+}
+
+// ── 布林带位置 ────────────────────────────────────────────────────────────────
+// 价格处于布林带下轨附近 → 超卖信号 → 做多
+def alpha_boll_position(data, period=20, n_std=2.0) {
+    boll = select date, symbol,
+               mavg(close, int(period)) as mid,
+               mstd(close, int(period)) as sigma
+           from data
+           context by symbol
+
+    joined = ej(data, boll, `date`symbol)
+
+    return select date, symbol,
+               -(close - mid) / iif(sigma < 1e-10, 1.0, sigma * n_std) as alpha_value
+           from joined
+           where not isNull(mid)
+}
+
+// =============================================================================
+// 市值类因子（需要市值数据）
+// =============================================================================
+
+// ── 规模因子（小市值效应）────────────────────────────────────────────────────
+// 需要额外加载市值数据
+def alpha_size(data) {
+    mv_tbl = loadTable("dfs://base", "mktcap")
+    min_d  = exec min(date) from data
+    max_d  = exec max(date) from data
+    syms   = exec distinct symbol from data
+
+    mv = select date, symbol, -log(total_mv) as alpha_value
+         from mv_tbl
+         where date between min_d[0] : max_d[0]
+         and symbol in syms
+
+    return select * from mv where not isNull(alpha_value)
+}
+
+print("✓ alpha_library.dos 加载完成（" +
+      "动量/反转/量价/波动率/技术指标/市值 因子可用）")

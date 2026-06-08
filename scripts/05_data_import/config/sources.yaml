@@ -1,0 +1,33 @@
+# sources.yaml
+# 每个 dataset 的数据源优先级列表
+# 按顺序尝试，第一个成功即停止（降级策略）
+
+datasets:
+
+  daily_quote:
+    sources: [akshare]
+    params:
+      batch_size: 50                 # 每次 API 请求的股票数量（AkShare 限速）
+
+  index_quote:
+    sources: [akshare]
+    params:
+      index_codes: ["000300", "000905", "000852", "000016"]
+
+  trade_cal:
+    sources: [akshare]
+
+  stock_info:
+    sources: [akshare]
+
+  industry:
+    sources: [akshare]
+
+  mktcap:
+    sources: [akshare]
+
+  universe:
+    sources: [akshare]
+    params:
+      index_codes: ["000300", "000905", "000852", "000016"]
+      update_freq: quarterly         # 季度更新

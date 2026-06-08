@@ -1,0 +1,88 @@
+// =============================================================================
+// DDB-Quant: 公共工具函数模块
+// 依赖: 无（最底层模块，其他所有模块依赖此模块）
+// =============================================================================
+
+// ── 生成唯一回测 ID ───────────────────────────────────────────────────────────
+def gen_run_id(prefix="bt") {
+    return prefix + "_" + format(now(), "yyyyMMdd_HHmmss")
+}
+
+// ── 校验 alpha_panel 格式 ─────────────────────────────────────────────────────
+// 标准格式：必须包含 date(DATE), symbol(SYMBOL), alpha_value(DOUBLE) 三列
+def validate_alpha_panel(panel, func_name="") {
+    cols = panel.schema().colDefs.name
+    required = ["date", "symbol", "alpha_value"]
+    for (col in required) {
+        if (not (col in cols)) {
+            throw "[" + func_name + "] alpha_panel 缺少必需列: '" + col + "'"
+        }
+    }
+    n_total = size(panel)
+    n_null  = exec count(*) from panel where isNull(alpha_value)
+    valid_pct = iif(n_total > 0, round((1.0 - double(n_null[0]) / n_total) * 100, 1), 0.0)
+    print("[" + func_name + "] alpha_panel 校验: 总行=" + string(n_total) +
+          " | NULL=" + string(n_null[0]) + " | 有效率=" + string(valid_pct) + "%")
+}
+
+// ── Panel 前向填充（非调仓日继承上次权重）────────────────────────────────────
+// 用途：interval > 1 时，将调仓日权重前向填充到所有交易日
+// 输入:
+//   panel:      含 date, symbol, alpha_value 列的 Table（稀疏，只有调仓日）
+//   all_dates:  所有需要覆盖的交易日期向量
+// 输出: 完整 Table（每个交易日都有各股票的权重）
+//
+// 向量化实现：
+//   1. 构造 all_dates × all_syms 笛卡尔积作为目标 panel
+//   2. 对整个 panel 一次性做 aj（asof join），按 symbol 分组匹配最近调仓日
+//   3. 过滤掉首个调仓日之前仍为 NULL 的行
+//   原逐 symbol 循环版本：N_sym 次 aj；新版：1次 aj，性能提升 ~N_sym 倍
+def ffill_panel(panel, all_dates) {
+    if (size(panel) == 0) return panel
+
+    all_syms = exec distinct symbol from panel
+    n_dates  = size(all_dates)
+    n_syms   = size(all_syms)
+
+    // Step 1: 构造目标 panel（all_dates × all_syms 笛卡尔积）
+    // 用 cj 做笛卡尔积，天然产生 symbol 分组排列（每个 symbol × 全量日期）
+    dates_tbl = table(all_dates as date)
+    syms_tbl  = table(all_syms  as symbol)
+    target    = cj(syms_tbl, dates_tbl)   // 结果：[s1×所有日期, s2×所有日期, ...]
+
+    // Step 2: 一次性 asof join（按 symbol 分组，对每组匹配最近的调仓日权重）
+    filled = aj(target, panel, `symbol`date)
+
+    // Step 3: 过滤掉首个调仓日之前（alpha_value 仍为 NULL）的行
+    return select date, symbol, alpha_value from filled where not isNull(alpha_value)
+}
+
+// ── 简单计时器 ────────────────────────────────────────────────────────────────
+def elapsed_msg(t0, label) {
+    ms = (now() - t0)
+    if (ms < 1000) {
+        return "[" + label + "] 耗时: " + string(ms) + "ms"
+    } else {
+        return "[" + label + "] 耗时: " + string(round(double(ms)/1000.0, 2)) + "s"
+    }
+}
+
+// ── 打印分割线 ────────────────────────────────────────────────────────────────
+def print_sep(title="") {
+    line = repeat("=", 60)
+    print(line)
+    if (title != "") print(title)
+}
+
+// ── 安全除法（避免除零）──────────────────────────────────────────────────────
+def safe_div(a, b, fill_val=0.0) {
+    return iif(abs(b) < 1e-10, fill_val, a / b)
+}
+
+// ── 截面标准差（避免方差过小）────────────────────────────────────────────────
+def safe_std(x) {
+    s = std(x)
+    return iif(isNull(s) or s < 1e-10, 1.0, s)
+}
+
+print("✓ common.dos 加载完成")

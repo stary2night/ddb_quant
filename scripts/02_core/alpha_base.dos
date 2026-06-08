@@ -1,0 +1,166 @@
+// =============================================================================
+// DDB-Quant: 因子基类模块
+// 对应 auto_all: AlphaBase::invoke_daily 的完整执行流水线
+// 依赖: universe.dos, alpha_ops.dos, trade_calendar.dos
+//
+// 核心设计：
+//   auto_all 的命令式 FOR_DI 循环 → DolphinDB 的声明式 CONTEXT BY
+//   auto_all 的 run_daily(di)     → 用户实现 f(data) → alpha_panel
+// =============================================================================
+
+// ── 加载因子计算所需的行情数据 ───────────────────────────────────────────────
+// 对应 auto_all: DataloaderBase
+// 自动向前扩展 lookback 窗口（因子计算需要历史数据）
+// lookback_days: 额外的历史窗口（默认60天，足够大多数中短期因子）
+def load_alpha_data(start_date, end_date, univ_symbols, lookback_days=60) {
+    quote = loadTable("dfs://market", "daily_quote")
+
+    // 向前扩展数据窗口
+    extended_start = offset_trade_date(start_date, -lookback_days)
+
+    result = select date, symbol, open, high, low, close, volume, amount, vwap, adjfactor
+             from quote
+             where date between extended_start : end_date
+             and symbol in univ_symbols
+             order by symbol, date
+
+    print("  加载行情数据: " + string(size(univ_symbols)) + " 只股票，" +
+          string(count_trade_days(extended_start, end_date)) + " 天（含 " +
+          string(lookback_days) + " 天 lookback）")
+    return result
+}
+
+// ── 加载附加数据（基本面/市值等）────────────────────────────────────────────
+// 返回 dict：key = 数据名，value = Table(date, symbol, value)
+def load_extra_data(data_names, start_date, end_date, univ_symbols) {
+    result = dict(STRING, ANY)
+    extended_start = offset_trade_date(start_date, -60)
+
+    for (name in data_names) {
+        if (name == "mktcap" or name == "total_mv" or name == "float_mv") {
+            mv_tbl   = loadTable("dfs://base", "mktcap")
+            col_name = iif(name == "float_mv", "float_mv", "total_mv")
+            d = eval(sql(
+                    select=sqlCol(["date", "symbol", col_name]),
+                    from=mv_tbl,
+                    where=[<date between extended_start : end_date>,
+                           <symbol in univ_symbols>]
+                ))
+            d.rename!(col_name, "value")
+            result[name] = d
+
+        } else if (name in ["sw1", "sw2", "wind1", "zx1"]) {
+            ind_tbl = loadTable("dfs://base", "industry")
+            d = eval(sql(
+                    select=sqlCol(["date", "symbol", name]),
+                    from=ind_tbl,
+                    where=[<date between extended_start : end_date>,
+                           <symbol in univ_symbols>]
+                ))
+            d.rename!(name, "value")
+            result[name] = d
+        }
+    }
+    return result
+}
+
+// ── 从已加载的行情数据派生可交易性掩码（避免二次查询 dfs://market）────────────
+// 对应 get_tradable_mask，但直接复用 load_alpha_data 已拉取的 data
+// 过滤条件与 get_tradable_mask 完全一致：
+//   1. 非一字板（high != low）
+//   2. 上市满60天
+// start_date/end_date：目标日期范围（data 含 lookback，只取回测区间内的行）
+def get_tradable_mask_from_data(data, start_date, end_date) {
+    info = loadTable("dfs://base_info", "stock_info")
+    i    = select symbol, list_date from info
+
+    // 只取目标日期范围内的 high/low（不含 lookback 窗口）
+    q = select date, symbol, high, low
+        from data
+        where date between start_date : end_date
+
+    joined = ej(q, i, `symbol)
+
+    return select date, symbol,
+               (high != low and (date - list_date) >= 60) as is_tradable
+           from joined
+}
+
+// ── 核心：执行因子函数并应用 universe 过滤 ────────────────────────────────────
+// 对应 auto_all: AlphaBase::invoke_daily 的 Step2 + Step3
+//
+// alpha_func: 用户定义的因子函数
+//   签名: f(data) -> Table(date DATE, symbol SYMBOL, alpha_value DOUBLE)
+//   data:  load_alpha_data 的输出（行情宽表）
+// delay: 因子使用延迟
+//   delay=1 → 用 T-1 日因子决定 T 日持仓（开盘前调仓，最常见）
+//   delay=0 → 用当日因子（收盘后调仓，对应 alpha_base_on_close=true）
+def run_alpha(alpha_func, data, univ_panel, delay=1) {
+    // Step 1: 调用用户因子函数（对应 run_daily(di)）
+    alpha_raw = alpha_func(data)
+
+    // 格式验证
+    cols = alpha_raw.schema().colDefs.name
+    if (not ("alpha_value" in cols)) {
+        throw "run_alpha: 因子函数必须返回包含 alpha_value 列的 Table"
+    }
+
+    // Step 2: Universe 过滤（对应 apply_universe_filter）
+    // 只保留出现在证券池中的股票（inner join）
+    result = select a.date, a.symbol, a.alpha_value
+             from alpha_raw a
+             inner join univ_panel u
+             on a.date = u.date and a.symbol = u.symbol
+
+    // Step 3: Delay 处理（对应 alpha_base_on_close 的时间调整）
+    // delay=1: 用 T-1 日的因子值，在 T 日开盘前形成持仓
+    if (delay > 0) {
+        result = select date, symbol,
+                     move(alpha_value, int(delay)) as alpha_value
+                 from result
+                 context by symbol
+        // 去掉前 delay 天没有 lag 值的行
+        result = select * from result where not isNull(alpha_value)
+    }
+
+    return result
+}
+
+// ── 完整 alpha 执行管道 ───────────────────────────────────────────────────────
+// 对应 auto_all: invoke_daily 的完整流水线（Step2~Step7）
+// 这是因子计算的最高层封装，依次执行：
+//   1. 调用用户因子函数
+//   2. Universe 过滤
+//   3. 可交易性过滤（ST/涨停等）
+//   4. AlphaOp 操作链
+//   5. 权重归一化（alpha_is_money=false）
+def run_alpha_pipeline(alpha_func, alpha_ops, data, univ_panel, tradable_mask=NULL, delay=1, alpha_is_money=0) {
+    // Step 1: 计算原始因子 + universe 过滤 + delay
+    alpha_raw = run_alpha(alpha_func, data, univ_panel, delay)
+
+    // Step 2: 可交易性过滤（对应 alphaop_consider_tradable）
+    // 注意：isNull 作用于 table 返回列向量，需用 typestr 判断是否为 NULL 标量
+    if (typestr(tradable_mask) != "VOID" and size(tradable_mask) > 0) {
+        alpha_raw = select a.date, a.symbol,
+                        iif(t.is_tradable, a.alpha_value, double(NULL)) as alpha_value
+                    from alpha_raw a
+                    left join tradable_mask t
+                    on a.date = t.date and a.symbol = t.symbol
+    }
+
+    // Step 3: AlphaOp 操作链（对应 for (auto op : m_operations)）
+    if (size(alpha_ops) > 0) {
+        alpha_processed = apply_alpha_ops(alpha_raw, alpha_ops)
+    } else {
+        alpha_processed = alpha_raw
+    }
+
+    // Step 4: 权重归一化（对应 scale_size_ignore_nan，alpha_is_money=false）
+    if (alpha_is_money == 0) {
+        alpha_processed = op_scale(alpha_processed)
+    }
+
+    return alpha_processed
+}
+
+print("✓ alpha_base.dos 加载完成")

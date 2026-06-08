@@ -1,0 +1,287 @@
+// =============================================================================
+// DDB-Quant: 因子操作链模块（AlphaOp）
+// 对应 auto_all: AlphaOperationBase 及其所有子类
+// 依赖: 无外部依赖（纯函数，输入/输出均为 alpha_panel）
+//
+// alpha_panel 标准格式: Table(date DATE, symbol SYMBOL, alpha_value DOUBLE)
+// 每个 op 函数：输入 alpha_panel → 输出新的 alpha_panel（不可变）
+// =============================================================================
+
+// =============================================================================
+// 基础标准化操作
+// =============================================================================
+
+// ── zscore 截面标准化 ─────────────────────────────────────────────────────────
+// 对应: alphaop_zscore(bound=N)
+// 实现: (x - mean(x)) / std(x)，可选截断 bound
+def op_zscore(alpha_panel, bound=3.0) {
+    t = select date, symbol,
+            (alpha_value - avg(alpha_value)) /
+            iif(std(alpha_value) < 1e-10, 1.0, std(alpha_value)) as alpha_value
+        from alpha_panel
+        context by date
+
+    if (bound > 0) {
+        b = double(bound)
+        update t set alpha_value = iif(alpha_value >  b,  b,
+                                  iif(alpha_value < -b, -b,
+                                      alpha_value))
+    }
+    return t
+}
+
+// ── winsorize 百分位去极值 ────────────────────────────────────────────────────
+// 对应: alphaop_winsorize(prob=0.05)
+// 实现: 截断到 [p_low, p_high] 分位数
+def op_winsorize(alpha_panel, prob=0.05) {
+    p_low  = int(prob * 100)
+    p_high = int((1.0 - prob) * 100)
+
+    return select date, symbol,
+               iif(alpha_value > percentile(alpha_value, p_high),
+                       percentile(alpha_value, p_high),
+               iif(alpha_value < percentile(alpha_value, p_low),
+                       percentile(alpha_value, p_low),
+                       alpha_value)) as alpha_value
+           from alpha_panel
+           context by date
+}
+
+// ── 中位数去极值 ──────────────────────────────────────────────────────────────
+// 对应: alphaop_winsorize_by_median(median=N)
+// 实现: 截断到 [med - n*MAD, med + n*MAD]
+//
+// 修复: 原实现在 context by date 的 SQL 中重复调用 median() 6次，性能极差。
+// 参考官方 factorBacktest.dos singleMadDel 做法：使用 defg 聚合函数预计算
+// med 和 MAD 各一次，再用 clip() 一步截断。
+defg mad_clip_(factor, n_mad) {
+    med = median(factor)
+    mad = median(abs(factor - med))
+    lo  = med - n_mad * mad
+    hi  = med + n_mad * mad
+    return clip(factor, lo, hi)
+}
+
+def op_winsorize_median(alpha_panel, n_mad=3.0) {
+    return select date, symbol,
+               mad_clip_(alpha_value, n_mad) as alpha_value
+           from alpha_panel
+           context by date
+}
+
+// ── rank 截面排序归一化 ───────────────────────────────────────────────────────
+// 对应: alphaop_powrank(exp=1, keep_sign=false)
+// 输出: 映射到 [-1, 1]（与 auto_all powrank 行为一致）
+def op_rank(alpha_panel) {
+    return select date, symbol,
+               rank(alpha_value, percent=true) * 2.0 - 1.0 as alpha_value
+           from alpha_panel
+           context by date
+}
+
+// ── scale 权重归一化 ──────────────────────────────────────────────────────────
+// 对应: auto_all alpha_is_money=false 时的 scale_size_ignore_nan
+// 实现: x / sum(|x|)，使权重绝对值之和 = 1
+def op_scale(alpha_panel) {
+    return select date, symbol,
+               alpha_value /
+               iif(sum(abs(alpha_value)) < 1e-10, 1.0, sum(abs(alpha_value)))
+               as alpha_value
+           from alpha_panel
+           context by date
+}
+
+// ── 保留多头（清零负值）──────────────────────────────────────────────────────
+// 对应: alphaop_longshort(only="long") 或 long_only 约束
+def op_long_only(alpha_panel) {
+    return select date, symbol,
+               iif(alpha_value > 0.0, alpha_value, double(NULL)) as alpha_value
+           from alpha_panel
+}
+
+// =============================================================================
+// 中性化操作
+// =============================================================================
+
+// ── 行业中性化 ────────────────────────────────────────────────────────────────
+// 对应: alphaop_neutral(industry_neutral="sw1")
+// 实现: 截面行业内去均值（去除行业效应）
+def op_neutralize_industry(alpha_panel, industry_col="sw1") {
+    min_d = exec min(date) from alpha_panel
+    max_d = exec max(date) from alpha_panel
+
+    ind_tbl = loadTable("dfs://base", "industry")
+
+    // 取行业字段（支持 sw1/sw2/wind1/zx1），直接用 eval(sql()) 执行并重命名
+    ind_data = eval(sql(
+        select=sqlCol(["date", "symbol", industry_col]),
+        from=ind_tbl,
+        where=[<date between min_d[0] : max_d[0]>]
+    ))
+    ind_data.rename!(industry_col, "ind_code")
+
+    joined = lj(alpha_panel, ind_data, `date`symbol)
+
+    // 行业内截面去均值
+    result = select date, symbol,
+                 alpha_value - avg(alpha_value) as alpha_value
+             from joined
+             where not isNull(ind_code)
+             context by date, ind_code
+
+    return result
+}
+
+// ── 风险因子中性化（截面 OLS 回归残差）───────────────────────────────────────
+// 对应: alphaop_neutral_risk_factor(risk_factor="size")
+// 实现: 对 alpha 对 risk_factor 做截面 OLS，取残差
+//
+// DolphinDB 的 defg 聚合函数实现截面 OLS
+def ols_resid_(y, x) {
+    n = size(y)
+    if (n < 3) return y
+    X = matrix(x, take(1.0, n))
+    betas = ols(y, X, false).beta
+    return y - betas[0] * x - betas[1]
+}
+
+def op_neutralize_risk(alpha_panel, risk_factor_name) {
+    min_d = exec min(date) from alpha_panel
+    max_d = exec max(date) from alpha_panel
+
+    risk_tbl = loadTable("dfs://base", "risk_factors")
+    risk_data = select date, symbol, factor_value as risk_val
+                from risk_tbl
+                where factor_name = symbol(risk_factor_name)
+                and date between min_d[0] : max_d[0]
+
+    joined = lj(alpha_panel, risk_data, `date`symbol)
+    joined = select * from joined where not isNull(risk_val)
+
+    return select date, symbol,
+               ols_resid_(alpha_value, risk_val) as alpha_value
+           from joined
+           context by date
+}
+
+// =============================================================================
+// 平滑 / 衰减操作
+// =============================================================================
+
+// ── 时间衰减平滑 ──────────────────────────────────────────────────────────────
+// 对应: alphaop_decay(days=N)
+// 实现: 加权移动平均，权重从 days 线性衰减到 1
+def op_decay(alpha_panel, days=5) {
+    d = int(days)
+    if (d <= 1) return alpha_panel
+    // 权重向量: [d, d-1, ..., 1]，归一化
+    w = double(d..1) / double(sum(1..d))
+
+    return select date, symbol,
+               mwavg(alpha_value, w, d) as alpha_value
+           from alpha_panel
+           context by symbol
+}
+
+// ── 移动平均平滑 ──────────────────────────────────────────────────────────────
+// 对应: alphaop_ma(days=N)
+def op_ma(alpha_panel, days=5) {
+    return select date, symbol,
+               mavg(alpha_value, int(days)) as alpha_value
+           from alpha_panel
+           context by symbol
+}
+
+// =============================================================================
+// 分层操作
+// =============================================================================
+
+// ── 截面分层过滤（保留指定分组）──────────────────────────────────────────────
+// 对应: alphaop_slice
+// n_groups: 分几层（默认5层）
+// pos: 保留第几层（1=最低, n_groups=最高）
+def op_slice(alpha_panel, n_groups=5, pos=5) {
+    return select date, symbol,
+               iif(int(ceil(rank(alpha_value, percent=true) * double(n_groups))) == int(pos),
+                   alpha_value,
+                   double(NULL)) as alpha_value
+           from alpha_panel
+           context by date
+}
+
+// =============================================================================
+// 操作链执行器（核心入口）
+// 对应 auto_all: AlphaOperationBase 责任链的统一调度
+// =============================================================================
+//
+// ops 格式：list of dict，每个 dict 必须包含 "name" 键，其余为参数
+// 示例:
+//   ops = [
+//     dict(["name","prob"],     ["winsorize", 0.05]),
+//     dict(["name","bound"],    ["zscore", 3.0]),
+//     dict(["name","col"],      ["neutralize_industry", "sw1"]),
+//     dict(["name"],            ["scale"])
+//   ]
+//
+def apply_alpha_ops(alpha_panel, ops) {
+    if (size(ops) == 0) return alpha_panel
+
+    result = alpha_panel
+    for (op in ops) {
+        op_name = op["name"]
+        t0 = now()
+
+        if      (op_name == "zscore") {
+            bound  = double(iif("bound" in op.keys(), op["bound"], 3.0))
+            result = op_zscore(result, bound)
+        }
+        else if (op_name == "winsorize") {
+            prob   = double(iif("prob" in op.keys(), op["prob"], 0.05))
+            result = op_winsorize(result, prob)
+        }
+        else if (op_name == "winsorize_median") {
+            n      = double(iif("n" in op.keys(), op["n"], 3.0))
+            result = op_winsorize_median(result, n)
+        }
+        else if (op_name == "rank") {
+            result = op_rank(result)
+        }
+        else if (op_name == "scale") {
+            result = op_scale(result)
+        }
+        else if (op_name == "long_only") {
+            result = op_long_only(result)
+        }
+        else if (op_name == "neutralize_industry") {
+            col    = string(iif("col" in op.keys(), op["col"], "sw1"))
+            result = op_neutralize_industry(result, col)
+        }
+        else if (op_name == "neutralize_risk") {
+            if (not ("factor" in op.keys())) throw "neutralize_risk 必须指定 factor 参数"
+            result = op_neutralize_risk(result, string(op["factor"]))
+        }
+        else if (op_name == "decay") {
+            d      = int(iif("days" in op.keys(), op["days"], 5))
+            result = op_decay(result, d)
+        }
+        else if (op_name == "ma") {
+            d      = int(iif("days" in op.keys(), op["days"], 5))
+            result = op_ma(result, d)
+        }
+        else if (op_name == "slice") {
+            ng  = int(iif("n_groups" in op.keys(), op["n_groups"], 5))
+            pos = int(iif("pos" in op.keys(), op["pos"], 5))
+            result = op_slice(result, ng, pos)
+        }
+        else {
+            throw "apply_alpha_ops: 未知操作 '" + op_name + "'"
+        }
+
+        ms = (now() - t0)
+        print("  op[" + op_name + "] 完成，行数=" + string(size(result)) +
+              "，耗时=" + string(ms) + "ms")
+    }
+    return result
+}
+
+print("✓ alpha_ops.dos 加载完成")

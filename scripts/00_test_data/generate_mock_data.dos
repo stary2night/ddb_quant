@@ -1,0 +1,219 @@
+// =============================================================================
+// DDB-Quant: 模拟数据生成脚本 (彻底修复 Symbol 标量转换错误版)
+// 执行顺序: 第2个执行
+// =============================================================================
+
+// =============================================================================
+// Step 1: 生成交易日历
+// =============================================================================
+def gen_trade_calendar(start_date, end_date) {
+    all_days = start_date..end_date
+    trade_days = all_days[weekday(all_days) between 1:5]
+    n = size(trade_days)
+    return table(trade_days as date, take(true, n) as is_trade_day)
+}
+
+// =============================================================================
+// Step 2: 生成股票基础信息
+// =============================================================================
+def gen_stock_info(n_stocks) {
+    n_sz = min(n_stocks, 300)
+    n_sh = max(0, n_stocks - n_sz)
+
+    sz_codes = symbol(lpad(string(1..n_sz), 6, "0") + ".SZ")
+    sh_codes = symbol(lpad(string(600001..(600001+n_sh-1)), 6, "0") + ".SH")
+    symbols = join(sz_codes, sh_codes)
+
+    sw1_list = symbol(["银行", "非银金融", "房地产", "建筑装饰", "建筑材料", "钢铁", "有色金属", "煤炭", "石油石化", "电力设备", "国防军工", "计算机", "电子", "通信", "传媒", "医药生物", "食品饮料", "农林牧渔", "纺织服装", "轻工制造", "机械设备", "汽车", "交通运输", "商贸零售", "社会服务", "综合", "公用事业", "环保"])
+    
+    return table(
+        symbols as symbol,
+        ("股票" + lpad(string(1..n_stocks), 4, "0")) as name,
+        take(symbol(["SZ", "SH"]), n_stocks) as exchange,
+        (2014.01.01 + rand(1500, n_stocks)) as list_date,
+        take(date(NULL), n_stocks) as delist_date,
+        take(sw1_list, n_stocks) as sw1,
+        take(symbol(["large", "mid", "small"]), n_stocks) as mktcap_class
+    )
+}
+
+// =============================================================================
+// Step 3: 生成日频行情
+// =============================================================================
+def gen_daily_quote(stock_info, trade_dates) {
+    n_stocks = size(stock_info)
+    n_days = size(trade_dates)
+    
+    market_factor = norm(0.0, 0.01, n_days)
+    sw1_list = exec distinct sw1 from stock_info
+    n_ind = size(sw1_list)
+    industry_matrix = matrix(DOUBLE, n_days, n_ind)
+    for (j in 0..(n_ind-1)) {
+        industry_matrix[j] = norm(0.0, 0.008, n_days)
+    }
+    
+    ind_map = dict(sw1_list, 0..(n_ind-1))
+    ind_ids = ind_map[stock_info.sw1]
+
+    res = table(n_stocks * n_days:0, 
+                `date`symbol`open`high`low`close`volume`amount`vwap`adjfactor,
+                [DATE, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, LONG, DOUBLE, DOUBLE, DOUBLE])
+
+    for (i in 0..(n_stocks-1)) {
+        sigma = (0.15 + rand(0.35, 1)[0]) / sqrt(252.0)
+        s0 = 5.0 + rand(145.0, 1)[0]
+        
+        ind_ret = industry_matrix[ind_ids[i]]
+        rets = market_factor * 0.5 + ind_ret * 0.3 + norm(0.0, sigma * 0.7, n_days)
+        prices = s0 * cumprod(exp(rets))
+        
+        opens = prices * (1.0 + norm(0.0, sigma * 0.2, n_days))
+        closes = prices
+        highs = max(opens, closes) * (1.0 + abs(norm(0.0, sigma * 0.4, n_days)))
+        lows = min(opens, closes) * (1.0 - abs(norm(0.0, sigma * 0.4, n_days)))
+        
+        vols = long(1000000 * exp(norm(0.0, 0.4, n_days)) * (1.0 + 2.0 * abs(rets)))
+        amts = vols * prices
+        
+        res.tableInsert([
+            trade_dates,
+            take(stock_info.symbol[i], n_days),
+            opens, highs, lows, closes, vols, amts, prices,
+            1.0 + (0..(n_days-1)) * 0.00005
+        ])
+    }
+    return res
+}
+
+// =============================================================================
+// Step 4: 生成市值数据
+// =============================================================================
+def gen_mktcap(daily_quote, stock_info) {
+    cap_map = dict(stock_info.symbol, 
+                   iif(stock_info.mktcap_class==`large, 1e9, iif(stock_info.mktcap_class==`mid, 5e8, 1e8)))
+    
+    return select 
+            date, 
+            symbol, 
+            close * cap_map[symbol] as total_mv,
+            close * cap_map[symbol] * 0.7 as float_mv,
+            long(cap_map[symbol]) as shares_total
+          from daily_quote
+}
+
+// =============================================================================
+// Step 5: 生成行业分类
+// =============================================================================
+def gen_industry(stock_info, trade_dates) {
+    dates_tbl = table(trade_dates as date)
+    sym_tbl = select symbol, sw1 from stock_info
+    res = cj(dates_tbl, sym_tbl)
+    return select date, symbol, sw1, sw1 as sw2, sw1 as wind1, sw1 as zx1 from res
+}
+
+// =============================================================================
+// Step 6: 生成证券池 (修复：先将标量转换为 Symbol 避免 SQL 报错)
+// =============================================================================
+def gen_universe(mktcap_tbl, univ_name, top_n) {
+    rebal_dates = select max(date) as date from mktcap_tbl
+                  where monthOfYear(date) in [3,6,9,12]
+                  group by year(date), monthOfYear(date)
+    
+    res = select
+            date, symbol,
+            total_mv / sum(total_mv) as weight
+          from mktcap_tbl
+          where date in rebal_dates.date
+          context by date
+          having rank(total_mv, false) < top_n
+
+    // symbol() 只接受向量，先包成单元素向量再取第0个得到 SYMBOL 标量
+    res[`univ_name] = take(symbol([univ_name])[0], size(res))
+    return res
+}
+
+// =============================================================================
+// Step 7: 生成模拟指数行情
+// =============================================================================
+def gen_index_quote(daily_quote, univ_data) {
+    res = select
+            avg(open) as open,
+            avg(close) as close,
+            long(avg(volume)) as volume,
+            avg(amount) as amount
+          from ej(daily_quote, univ_data, `date`symbol)
+          group by date, univ_name
+    // 将 group by 列 univ_name 重命名为 symbol
+    return select date, univ_name as symbol, open, close, volume, amount from res
+}
+
+// =============================================================================
+// Step 8: 生成风险因子 (修复：使用常量 Symbol)
+// =============================================================================
+def gen_risk_factors(daily_quote, mktcap_tbl) {
+    sName = `size
+    mName = `momentum
+    
+    size_f = select date, symbol, take(sName, count(*)) as factor_name,
+                (log(total_mv) - avg(log(total_mv))) / iif(std(log(total_mv))==0, 1.0, std(log(total_mv))) as factor_value
+             from mktcap_tbl context by date
+    
+    mom_raw = select date, symbol, (close/move(close, 20)-1) as ret from daily_quote context by symbol
+    mom_f = select date, symbol, take(mName, count(*)) as factor_name,
+                (ret - avg(ret))/iif(std(ret)==0, 1.0, std(ret)) as factor_value
+            from mom_raw context by date
+            
+    t1 = select date, symbol, factor_name, factor_value from size_f
+    t2 = select date, symbol, factor_name, factor_value from mom_f
+    return unionAll([t1, t2], false)
+}
+
+// =============================================================================
+// 主入口
+// =============================================================================
+def generate_all_mock_data() {
+    N_STOCKS = 500
+    START_DATE = 2019.01.01
+    END_DATE = 2023.12.31
+
+    t0 = now()
+    print("DDB-Quant: 开始生成模拟数据...")
+
+    trade_cal = gen_trade_calendar(START_DATE, END_DATE)
+    trade_dates = exec date from trade_cal where is_trade_day=true
+    stock_info = gen_stock_info(N_STOCKS)
+
+    daily_quote = gen_daily_quote(stock_info, trade_dates)
+    mktcap_tbl = gen_mktcap(daily_quote, stock_info)
+
+    industry_tbl = gen_industry(stock_info, trade_dates)
+    
+    // 调用时直接传入字符串
+    univ300 = gen_universe(mktcap_tbl, "MOCK300", 300)
+    univ500 = gen_universe(mktcap_tbl, "MOCK500", 500)
+    univ_all = unionAll([univ300, univ500], false)
+
+    index_quote = gen_index_quote(daily_quote, univ_all)
+    risk_factors = gen_risk_factors(daily_quote, mktcap_tbl)
+
+    print("数据生成完毕，正在写入 DFS...")
+    
+    try { login(`admin, `123456) } catch(ex) {}
+
+    loadTable("dfs://base", "trade_cal").append!(trade_cal)
+    loadTable("dfs://base_info", "stock_info").append!(stock_info)
+    loadTable("dfs://market", "daily_quote").append!(daily_quote)
+    loadTable("dfs://market", "index_quote").append!(index_quote)
+    loadTable("dfs://base", "mktcap").append!(mktcap_tbl)
+    loadTable("dfs://base", "industry").append!(industry_tbl)
+    loadTable("dfs://universe", "universe_data").append!(univ_all)
+    
+    clean_factors = select * from risk_factors where not isNull(factor_value)
+    loadTable("dfs://base", "risk_factors").append!(clean_factors)
+
+    print("============================================================")
+    print("模拟数据生成成功！总耗时: " + string((now()-t0)/1000.0) + "s")
+    print("============================================================")
+}
+
+generate_all_mock_data()

@@ -1,0 +1,108 @@
+// =============================================================================
+// DDB-Quant: 快速上手示例
+// 运行前提：
+//   1. 已执行 01_setup/create_databases.dos
+//   2. 已执行 00_test_data/generate_mock_data.dos
+//   3. 已执行 load_all.dos（加载所有模块）
+// =============================================================================
+
+// =====================================
+// 示例 1：最简单的单因子回测
+// =====================================
+
+// 第一步：定义因子（用户只需写这一个函数）
+def my_alpha(data) {
+    // 20日动量因子
+    return select date, symbol,
+               close / move(close, 20) - 1.0 as alpha_value
+           from data
+           context by symbol
+}
+
+// 第二步：配置 AlphaOp 链（对应 auto_all 的 <operations> 配置）
+ops = [
+    dict(["name","prob"],  ["winsorize", 0.05]),   // 去极值
+    dict(["name","bound"], ["zscore", 3.0]),        // 标准化
+    dict(["name","col"],   ["neutralize_industry", "sw1"]),  // 行业中性化
+    dict(["name"],         ["scale"])               // 归一化权重
+]
+
+// 第三步：运行回测
+result = run_backtest(
+    alpha_func   = my_alpha,
+    univ_name    = "MOCK300",     // 证券池
+    start_date   = 2020.01.01,
+    end_date     = 2023.12.31,
+    alpha_ops    = ops,
+    delay        = 1,             // T-1日因子，T日建仓
+    interval     = 5,             // 每5个交易日调仓一次（周频）
+    bench_symbol = "mock300.IDX"
+)
+
+// 第四步：查看结果
+print("\n绩效汇总:")
+print(result["stats"])
+
+print("\nIC统计:")
+print(result["ic_stats"])
+
+// =====================================
+// 示例 2：多因子合成
+// =====================================
+
+def alpha_momentum(data) {
+    return select date, symbol,
+               close / move(close, 20) - 1.0 as alpha_value
+           from data context by symbol
+}
+
+def alpha_reversal(data) {
+    return select date, symbol,
+               -(close / move(close, 5) - 1.0) as alpha_value
+           from data context by symbol
+}
+
+def alpha_low_vol(data) {
+    vol = select date, symbol,
+              mstd(close / prev(close) - 1.0, 20) as alpha_value
+          from data context by symbol
+    return select date, symbol, -alpha_value as alpha_value from vol
+}
+
+result_multi = run_backtest_multi(
+    alpha_funcs    = [alpha_momentum, alpha_reversal, alpha_low_vol],
+    univ_name      = "MOCK300",
+    start_date     = 2020.01.01,
+    end_date       = 2023.12.31,
+    combine_method = "equal",      // 等权合成
+    bench_symbol   = "mock300.IDX"
+)
+
+print("\n多因子回测绩效:")
+print(result_multi["stats"])
+
+// =====================================
+// 示例 3：参数扫描（动量周期优化）
+// =====================================
+
+def mom_n(d, n) {
+    return select date, symbol,
+               close / move(close, n) - 1.0 as alpha_value
+           from d context by symbol
+}
+
+def make_mom(params) {
+    n = int(params["period"])
+    return mom_n{, n}
+}
+
+scan = run_param_scan(
+    alpha_func_factory = make_mom,
+    param_grid         = dict(["period"], [[5, 10, 20, 40, 60]]),
+    univ_name          = "MOCK300",
+    start_date         = 2020.01.01,
+    end_date           = 2023.12.31
+)
+
+print("\n参数扫描结果（按夏普排序）:")
+print(scan[each(isNull, scan.sharpe) == false].sortBy!("sharpe", false))

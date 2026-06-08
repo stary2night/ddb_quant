@@ -1,0 +1,62 @@
+// =============================================================================
+// DDB-Quant: 交易日历模块
+// 依赖: common.dos, dfs://base/trade_cal
+// =============================================================================
+
+// ── 获取指定区间内所有交易日 ─────────────────────────────────────────────────
+def get_trade_dates(start_date, end_date) {
+    cal = loadTable("dfs://base", "trade_cal")
+    return exec date from cal
+           where date between start_date : end_date
+           and is_trade_day = true
+           order by date
+}
+
+// ── 获取某日期之后的第 n 个交易日 ────────────────────────────────────────────
+// n > 0: 向后偏移; n < 0: 向前偏移; n = 0: 返回当天（若非交易日取下一个）
+def offset_trade_date(base_date, n_days) {
+    if (n_days >= 0) {
+        candidates = get_trade_dates(base_date, base_date + (n_days + 60))
+        if (size(candidates) <= n_days) {
+            throw "offset_trade_date: 日期超出范围 base=" + string(base_date) + " n=" + string(n_days)
+        }
+        return candidates[n_days]
+    } else {
+        candidates = get_trade_dates(base_date + (n_days * 2 - 60), base_date)
+        n = size(candidates)
+        if (n < abs(n_days)) {
+            throw "offset_trade_date: 日期超出范围 base=" + string(base_date) + " n=" + string(n_days)
+        }
+        return candidates[n + n_days]
+    }
+}
+
+// ── 获取区间内调仓日（每隔 interval 个交易日取一个）──────────────────────────
+// 对应 auto_all 的 interval 参数
+// interval=1 → 每日, interval=5 → 每周, interval=21 → 每月
+def get_rebalance_dates(start_date, end_date, interval) {
+    if (interval <= 0) throw "interval 必须大于 0"
+    trade_dates = get_trade_dates(start_date, end_date)
+    n = size(trade_dates)
+    if (n == 0) return date([])
+    if (interval == 1) return trade_dates
+    // 从第一个交易日开始，每隔 interval 取一个
+    idx = (0..int(n \ interval)) * interval
+    idx = idx[idx < n]
+    return trade_dates[idx]
+}
+
+// ── 计算两个日期之间的交易日数量 ─────────────────────────────────────────────
+def count_trade_days(start_date, end_date) {
+    return size(get_trade_dates(start_date, end_date))
+}
+
+// ── 判断某日期是否为交易日 ───────────────────────────────────────────────────
+def is_trade_day(d) {
+    cal = loadTable("dfs://base", "trade_cal")
+    result = exec is_trade_day from cal where date = d
+    if (size(result) == 0) return false
+    return result[0]
+}
+
+print("✓ trade_calendar.dos 加载完成")

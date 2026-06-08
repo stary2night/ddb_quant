@@ -1,0 +1,173 @@
+// =============================================================================
+// DDB-Quant: 多因子合成模块
+// 对应 auto_all: AlphaMetaBase
+// 依赖: alpha_base.dos, alpha_ops.dos, stat_engine.dos
+// =============================================================================
+
+// ── 等权合成 ──────────────────────────────────────────────────────────────────
+// 对应 auto_all: AlphaMetaBase 等权组合模式
+// alpha_list: list of alpha_panel（每个元素已经过各自的 ops 处理）
+def combine_equal(alpha_list) {
+    n = size(alpha_list)
+    if (n == 0) throw "combine_equal: alpha_list 为空"
+    if (n == 1) return alpha_list[0]
+
+    // 以第一个为基础，逐个累加
+    result = select date, symbol,
+                 alpha_value / double(n) as alpha_value
+             from alpha_list[0]
+
+    for (i in 1..(n-1)) {
+        contrib = select date, symbol,
+                      alpha_value / double(n) as contrib_val
+                  from alpha_list[i]
+
+        result = select r.date, r.symbol,
+                     r.alpha_value +
+                     iif(isNull(c.contrib_val), 0.0, c.contrib_val) as alpha_value
+                 from result r
+                 left join contrib c
+                 on r.date = c.date and r.symbol = c.symbol
+    }
+    return result
+}
+
+// ── 加权合成 ──────────────────────────────────────────────────────────────────
+// 对应 auto_all: AlphaMetaBase 自定义权重模式
+// weights: DOUBLE vector，与 alpha_list 等长（自动归一化）
+def combine_weighted(alpha_list, weights) {
+    n = size(alpha_list)
+    if (n != size(weights)) {
+        throw "combine_weighted: alpha_list 和 weights 长度不匹配"
+    }
+    // 归一化权重（绝对值之和 = 1）
+    total_w   = sum(abs(weights))
+    if (total_w < 1e-10) throw "combine_weighted: weights 之和为 0"
+    norm_w = weights / total_w
+
+    w0 = double(norm_w[0])
+    result = select date, symbol,
+                 alpha_value * w0 as alpha_value
+             from alpha_list[0]
+
+    for (i in 1..(n-1)) {
+        wi = double(norm_w[i])
+        contrib = select date, symbol,
+                      alpha_value * wi as contrib_val
+                  from alpha_list[i]
+
+        result = select r.date, r.symbol,
+                     r.alpha_value +
+                     iif(isNull(c.contrib_val), 0.0, c.contrib_val) as alpha_value
+                 from result r
+                 left join contrib c
+                 on r.date = c.date and r.symbol = c.symbol
+    }
+    return result
+}
+
+// ── IC 加权合成（动态权重）────────────────────────────────────────────────────
+// 根据各因子近期 IC 绝对值分配合成权重
+// lookback_days: 计算 IC 的历史窗口（默认 60 交易日）
+def combine_ic_weighted(alpha_list, lookback_days=60) {
+    n = size(alpha_list)
+    if (n == 0) throw "combine_ic_weighted: alpha_list 为空"
+
+    ic_vals = array(DOUBLE, n)
+    for (i in 0..(n-1)) {
+        alpha = alpha_list[i]
+        // 取最近 lookback_days 天的数据
+        all_dates = exec distinct date from alpha order by date desc
+        n_avail   = size(all_dates)
+        recent_n  = min(lookback_days, n_avail)
+        recent_dates = all_dates[0:recent_n]
+
+        recent_alpha = select * from alpha where date in recent_dates
+        ic_stat = calc_ic(recent_alpha, [1])
+        ic_vals[i] = abs(ic_stat["IC均值(1d)"])
+    }
+
+    total_ic = sum(ic_vals)
+    if (total_ic < 1e-10) {
+        print("combine_ic_weighted: IC 均为 0，退化为等权")
+        weights = take(1.0 / double(n), n)
+    } else {
+        weights = ic_vals / total_ic
+    }
+
+    print("combine_ic_weighted 权重: " + string(round(weights, 4)))
+    return combine_weighted(alpha_list, weights)
+}
+
+// ── 高层封装：多因子 Pipeline ─────────────────────────────────────────────────
+// 完整流程：数据加载 → 各因子计算 → 标准化 → 合成 → 合成后 ops
+//
+// alpha_funcs:    list of 因子函数
+// per_alpha_ops:  list of list，每个子 list 是对应因子的 ops（可为空 list）
+// combine_method: "equal" / "weighted" / "ic"
+// combine_weights: 仅 "weighted" 时使用
+// post_ops:       合成后统一应用的 ops
+def build_composite_alpha(alpha_funcs, univ_name, start_date, end_date, per_alpha_ops=NULL, combine_method="equal", combine_weights=NULL, post_ops=NULL, delay=1, lookback_days=60) {
+    n = size(alpha_funcs)
+    if (n == 0) throw "build_composite_alpha: alpha_funcs 为空"
+
+    // 准备数据（共享，只加载一次）
+    univ_panel = get_universe_panel(univ_name, start_date, end_date)
+    all_syms   = exec distinct symbol from univ_panel
+    data       = load_alpha_data(start_date, end_date, all_syms, lookback_days)
+    tradable   = get_tradable_mask_from_data(data, start_date, end_date)
+
+    print("build_composite_alpha: " + string(n) + " 个因子，方法=" + combine_method)
+
+    // 逐个计算各因子
+    alpha_list = []
+    for (i in 0..(n-1)) {
+        print("  计算因子 " + string(i+1) + "/" + string(n) + "...")
+
+        // 获取该因子的 ops（若未指定则用空）
+        if (typestr(per_alpha_ops) == "VOID" or size(per_alpha_ops) <= i) {
+            this_ops = []
+        } else {
+            this_ops = per_alpha_ops[i]
+        }
+
+        // 计算因子 + 应用 ops
+        a = run_alpha_pipeline(
+            alpha_funcs[i], this_ops, data, univ_panel, tradable, delay
+        )
+        // 各因子统一做 zscore（标准化到同一量纲后再合成）
+        a = op_zscore(a, 3.0)
+        alpha_list.append!(a)
+    }
+
+    // 合成
+    print("  合成因子（方法: " + combine_method + "）...")
+    if (combine_method == "equal") {
+        combined = combine_equal(alpha_list)
+    } else if (combine_method == "weighted") {
+        if (size(combine_weights) == 0) {
+            throw "combine_method='weighted' 必须提供 combine_weights"
+        }
+        combined = combine_weighted(alpha_list, combine_weights)
+    } else if (combine_method == "ic") {
+        combined = combine_ic_weighted(alpha_list)
+    } else {
+        throw "不支持的合成方法: " + combine_method
+    }
+
+    // 合成后统一 ops
+    if (typestr(post_ops) != "VOID") {
+        if (size(post_ops) > 0) {
+            print("  应用合成后 ops...")
+            combined = apply_alpha_ops(combined, post_ops)
+        }
+    }
+
+    // 最终归一化
+    combined = op_scale(combined)
+
+    print("build_composite_alpha 完成，输出 " + string(size(combined)) + " 行")
+    return combined
+}
+
+print("✓ alpha_meta.dos 加载完成")

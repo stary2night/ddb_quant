@@ -1,0 +1,234 @@
+// =============================================================================
+// DDB-Quant: 数据查询 API
+// 提供统一的数据访问接口，避免在因子研究中重复手写 DFS SQL
+// 对应 auto_all: DataloaderBase 的数据注册与查询体系
+// 依赖: universe.dos（get_universe），stat_engine.dos（calc_stats）
+//
+// 函数清单：
+//   ── 行情类 ──
+//   get_stock_quote     - 单股历史行情
+//   get_adj_close       - 多股前复权收盘价
+//   get_returns         - 多股日收益率序列
+//   get_cross_section   - 某日截面快照（可选证券池过滤）
+//   get_index_quote     - 指数历史行情
+//   ── 基础数据类 ──
+//   get_industry        - 行业分类（asof 点时查询）
+//   get_mktcap          - 市值数据（日频）
+//   get_index_members   - 指数成分（get_universe 别名）
+//   get_stock_info      - 股票基本信息
+//   ── 因子 / 风险类 ──
+//   get_factor_exposure - Barra 风险因子暴露
+//   ── 回测结果类 ──
+//   list_backtests      - 列出所有历史回测
+//   get_backtest_result - 按 run_id 加载历史回测
+// =============================================================================
+
+// ═════════════════════════════════════════════════════════════
+// 行情类
+// ═════════════════════════════════════════════════════════════
+
+// ── 单股历史行情 ──────────────────────────────────────────────────────────────
+// fields: NULL → 全列；["close","volume"] → 只返回指定列（date/symbol 自动包含）
+// 返回 Table(...) 按 date 升序
+def get_stock_quote(symbol_code, start_date, end_date, fields=NULL) {
+    quote = loadTable("dfs://market", "daily_quote")
+    sym   = symbol([string(symbol_code)])[0]
+
+    if (typestr(fields) == "VOID") {
+        return select * from quote
+               where symbol = sym and date between start_date : end_date
+               order by date
+    } else {
+        sel_cols = join(["date", "symbol"], fields)
+        return eval(sql(
+            select = sqlCol(sel_cols),
+            from   = quote,
+            where  = [<symbol = sym>, <date between start_date : end_date>]
+        ))
+    }
+}
+
+// ── 多股前复权收盘价 ──────────────────────────────────────────────────────────
+// 返回 Table(date, symbol, adj_close)，adj_close = close × adjfactor
+def get_adj_close(symbols, start_date, end_date) {
+    quote = loadTable("dfs://market", "daily_quote")
+    return select date, symbol, close * adjfactor as adj_close
+           from quote
+           where symbol in symbols and date between start_date : end_date
+           order by symbol, date
+}
+
+// ── 多股日收益率序列 ──────────────────────────────────────────────────────────
+// 返回 Table(date, symbol, ret)，ret = close_t / close_{t-1} - 1
+def get_returns(symbols, start_date, end_date) {
+    quote     = loadTable("dfs://market", "daily_quote")
+    // 向前扩1天：避免 start_date 首行 prev(close) 为 NULL 导致收益缺失
+    ext_start = temporalAdd(start_date, -1, "d")
+
+    raw = select date, symbol,
+              close / prev(close) - 1.0 as ret
+          from quote
+          where symbol in symbols and date between ext_start : end_date
+          context by symbol
+
+    return select * from raw where date >= start_date
+}
+
+// ── 截面快照（某日全市场 / 指定证券池）────────────────────────────────────────
+// univ_name: NULL → 全市场；"000300"/"000300+000905" → 只返回该证券池股票
+// fields:    NULL → 全列；["close","volume"] → 指定列
+// 返回 Table(...)
+def get_cross_section(trade_date, univ_name=NULL, fields=NULL) {
+    quote = loadTable("dfs://market", "daily_quote")
+
+    if (typestr(fields) == "VOID") {
+        data = select * from quote where date = trade_date
+    } else {
+        sel_cols = join(["date", "symbol"], fields)
+        data = eval(sql(
+            select = sqlCol(sel_cols),
+            from   = quote,
+            where  = [<date = trade_date>]
+        ))
+    }
+
+    if (typestr(univ_name) != "VOID") {
+        syms = get_universe(univ_name, trade_date)
+        data = select * from data where symbol in syms
+    }
+
+    return data
+}
+
+// ── 指数历史行情 ──────────────────────────────────────────────────────────────
+// 返回 Table(date, symbol, open, high, low, close, volume, amount) 按 date 升序
+def get_index_quote(index_symbol, start_date, end_date) {
+    idx_q = loadTable("dfs://market", "index_quote")
+    sym   = symbol([string(index_symbol)])[0]
+    return select * from idx_q
+           where symbol = sym and date between start_date : end_date
+           order by date
+}
+
+// ═════════════════════════════════════════════════════════════
+// 基础数据类
+// ═════════════════════════════════════════════════════════════
+
+// ── 行业分类（asof 点时查询）─────────────────────────────────────────────────
+// level:      "sw1" / "sw2" / "wind1" / "zx1"
+// trade_date: 查询日期；asof join 取该日期之前（含）最新一次行业记录
+// 返回 Table(symbol, <level>)
+def get_industry(symbols, trade_date, level="sw1") {
+    ind = loadTable("dfs://base", "industry")
+
+    // 构造查询目标（每个 symbol 一行，date = trade_date）
+    q = table(symbols as symbol, take(trade_date, size(symbols)) as date)
+
+    // asof join：取每个 symbol 在 trade_date 之前（含）最新行业记录
+    ref    = eval(sql(
+                 select = sqlCol(["date", "symbol", level]),
+                 from   = ind,
+                 where  = [<symbol in symbols>]
+             ))
+    ref    = select * from ref order by symbol, date
+    filled = aj(q, ref, `symbol`date)
+
+    return eval(sql(select = sqlCol(["symbol", level]), from = filled))
+}
+
+// ── 市值数据（日频精确查询）──────────────────────────────────────────────────
+// field: "total_mv"（总市值，元）/ "float_mv"（流通市值，元）
+// 返回 Table(date, symbol, <field>)
+// 注：市值为日频数据，trade_date 请使用交易日；非交易日无数据
+def get_mktcap(symbols, trade_date, field="total_mv") {
+    mv = loadTable("dfs://base", "mktcap")
+    return eval(sql(
+        select = sqlCol(["date", "symbol", field]),
+        from   = mv,
+        where  = [<symbol in symbols>, <date = trade_date>]
+    ))
+}
+
+// ── 指数成分（get_universe 的语义别名）──────────────────────────────────────
+// index_name: "000300" / "000905" / "000852" / "000300+000905" 等
+// 返回 SYMBOL 向量
+def get_index_members(index_name, trade_date) {
+    return get_universe(index_name, trade_date)
+}
+
+// ── 股票基本信息 ──────────────────────────────────────────────────────────────
+// symbols: NULL → 全部股票；传入 SYMBOL 向量 → 只返回指定股票
+// 返回 Table(symbol, name, exchange, list_date, delist_date, ...)
+def get_stock_info(symbols=NULL) {
+    info = loadTable("dfs://base_info", "stock_info")
+    if (typestr(symbols) == "VOID") {
+        return select * from info
+    } else {
+        return select * from info where symbol in symbols
+    }
+}
+
+// ═════════════════════════════════════════════════════════════
+// 因子 / 风险类
+// ═════════════════════════════════════════════════════════════
+
+// ── Barra 风险因子暴露 ────────────────────────────────────────────────────────
+// factor_names: STRING 向量，如 ["SIZE", "BETA", "MOM"]
+// 返回 Table(date, symbol, factor_name, factor_value)（宽表转长表格式）
+// 注：Barra 因子需先通过 barra.dos 的 build_barra_factors() 写入 dfs://base/risk_factors
+def get_factor_exposure(symbols, trade_date, factor_names) {
+    rf     = loadTable("dfs://base", "risk_factors")
+    fnames = symbol(factor_names)
+
+    return select date, symbol, factor_name, factor_value
+           from rf
+           where symbol in symbols
+           and date = trade_date
+           and factor_name in fnames
+}
+
+// ═════════════════════════════════════════════════════════════
+// 回测结果类
+// ═════════════════════════════════════════════════════════════
+
+// ── 列出所有历史回测 ──────────────────────────────────────────────────────────
+// 返回 Table(run_id, start_date, end_date, n_days) 按最新日期降序
+// 前提：run_backtest 时设置 save_result=1
+def list_backtests() {
+    bt = loadTable("dfs://results", "bt_returns")
+    return select run_id,
+               min(date) as start_date,
+               max(date) as end_date,
+               count(*)  as n_days
+           from bt
+           group by run_id
+           order by end_date desc
+}
+
+// ── 按 run_id 加载历史回测结果 ────────────────────────────────────────────────
+// 返回 dict(run_id, stats, daily_returns, weights)
+// 前提：run_backtest 时设置 save_result=1
+def get_backtest_result(run_id_str) {
+    rid = symbol([string(run_id_str)])[0]
+
+    daily_ret = select * from loadTable("dfs://results", "bt_returns")
+                where run_id = rid
+                order by date
+
+    weights = select * from loadTable("dfs://results", "bt_weights")
+              where run_id = rid
+              order by date, symbol
+
+    if (size(daily_ret) == 0) {
+        throw "get_backtest_result: run_id '" + string(run_id_str) + "' 不存在或未持久化"
+    }
+
+    stats = calc_stats(daily_ret)
+
+    return dict(
+        ["run_id", "stats", "daily_returns", "weights"],
+        [string(run_id_str), stats, daily_ret, weights]
+    )
+}
+
+print("✓ query_api.dos 加载完成")

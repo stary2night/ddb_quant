@@ -1,0 +1,36 @@
+// =============================================================================
+// DDB-Quant: 统一模块加载脚本
+// 在 DolphinDB GUI 或 Python session.run() 中执行此脚本，加载所有模块
+//
+// 使用方式（DolphinDB GUI）:
+//   run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/load_all.dos")
+//
+// 使用方式（Python）:
+//   with open("scripts/load_all.dos", "r", encoding="utf-8") as f:
+//       session.run(f.read())
+//
+// 注意：DolphinDB run() 嵌套调用时外层局部变量（如 BASE）可能丢失作用域，
+//   故此处直接写全路径，不用变量拼接。
+// =============================================================================
+
+// ── 按依赖顺序加载模块 ───────────────────────────────────────────────────────
+print("============================================================")
+print("DDB-Quant: 加载模块...")
+
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/common.dos")
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/trade_calendar.dos")
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/universe.dos")
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/alpha_ops.dos")
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/alpha_base.dos")
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/stat_engine.dos")
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/transaction_cost.dos")   // 交易成本（依赖 stat_engine）
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/alpha_meta.dos")
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/backtest_engine.dos")
+run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/02_core/query_api.dos")           // 数据查询 API（依赖 universe、stat_engine）
+
+// 可选：加载内置因子库
+// run("/mnt/c/Users/dengl/my_projects/ddb_quant/scripts/03_alpha_library/alpha_library.dos")
+
+print("============================================================")
+print("DDB-Quant 加载完成！可以开始使用 run_backtest() 进行回测。")
+print("============================================================")
